@@ -1,0 +1,396 @@
+//! Generic GGUF v2/v3 (`GGUF` magic) container parser & writer supporting arbitrary metadata
+//! KV pairs and aligned quantized tensor payloads (`F32`, `F16`, `BF16`, `Q4_0`..`Q8_0`,
+//! `Q2_K`..`Q6_K`). Shared across `zig-asr` and `zig-tts`.
+const std = @import("std");
+const quant = @import("../quant.zig");
+const tensor_mod = @import("../Tensor.zig");
+
+pub const GGUF_MAGIC = "GGUF".*;
+pub const max_file_bytes: usize = 4 * 1024 * 1024 * 1024;
+pub const default_alignment: usize = 32;
+
+pub fn isGguf(bytes: []const u8) bool {
+    return bytes.len >= 4 and std.mem.eql(u8, bytes[0..4], &GGUF_MAGIC);
+}
+
+pub const MetaValue = union(enum) {
+    u8: u8,
+    i8: i8,
+    u16: u16,
+    i16: i16,
+    u32: u32,
+    i32: i32,
+    f32: f32,
+    bool: bool,
+    string: []const u8,
+    u64: u64,
+    i64: i64,
+    f64: f64,
+    skipped_array: void,
+};
+
+pub const TensorInfo = struct {
+    name: []const u8,
+    n_dims: usize,
+    ne: [4]usize,
+    qtype: quant.QuantType,
+    offset: usize,
+    byte_len: usize,
+
+    pub fn numel(self: TensorInfo) usize {
+        var n: usize = 1;
+        for (0..self.n_dims) |i| n *= self.ne[i];
+        return n;
+    }
+};
+
+pub const ParsedGguf = struct {
+    version: u32,
+    alignment: usize,
+    data_base: usize,
+    bytes: []const u8,
+    metadata: std.StringHashMap(MetaValue),
+    tensors: std.StringHashMap(TensorInfo),
+
+    pub fn deinit(self: *ParsedGguf) void {
+        self.metadata.deinit();
+        self.tensors.deinit();
+    }
+
+    pub fn rawSlice(self: *const ParsedGguf, info: TensorInfo) []const u8 {
+        return self.bytes[self.data_base + info.offset .. self.data_base + info.offset + info.byte_len];
+    }
+
+    pub fn readF32Alloc(self: *const ParsedGguf, allocator: std.mem.Allocator, name: []const u8) ![]f32 {
+        const info = self.tensors.get(name) orelse return error.TensorNotFound;
+        const n = info.numel();
+        const cols = if (info.n_dims >= 1) info.ne[0] else 1;
+        const rows = if (cols > 0) n / cols else 0;
+        const raw = self.rawSlice(info);
+        const rb = info.qtype.rowBytes(cols);
+        if (raw.len < rows * rb) return error.InvalidModel;
+        const out = try allocator.alloc(f32, n);
+        for (0..rows) |r| {
+            quant.dequantizeRow(info.qtype, raw[r * rb .. (r + 1) * rb], out[r * cols .. (r + 1) * cols]);
+        }
+        return out;
+    }
+
+    pub fn readWeightMatrix(
+        self: *const ParsedGguf,
+        allocator: std.mem.Allocator,
+        name: []const u8,
+        rows: usize,
+        cols: usize,
+        borrow: bool,
+    ) !tensor_mod.WeightMatrix {
+        const info = self.tensors.get(name) orelse return error.TensorNotFound;
+        const raw = self.rawSlice(info);
+        const expected = rows * info.qtype.rowBytes(cols);
+        if (raw.len < expected) return error.InvalidModel;
+        if (borrow) {
+            return .{ .rows = rows, .cols = cols, .qtype = info.qtype, .bytes = raw[0..expected], .owned = false };
+        }
+        const dup = try allocator.dupe(u8, raw[0..expected]);
+        return .{ .rows = rows, .cols = cols, .qtype = info.qtype, .bytes = dup, .owned = true };
+    }
+};
+
+const Reader = struct {
+    data: []const u8,
+    pos: usize = 0,
+
+    fn readU8(self: *Reader) !u8 {
+        if (self.pos + 1 > self.data.len) return error.InvalidModel;
+        const v = self.data[self.pos];
+        self.pos += 1;
+        return v;
+    }
+    fn readU16(self: *Reader) !u16 {
+        if (self.pos + 2 > self.data.len) return error.InvalidModel;
+        const v = std.mem.readInt(u16, self.data[self.pos..][0..2], .little);
+        self.pos += 2;
+        return v;
+    }
+    fn readU32(self: *Reader) !u32 {
+        if (self.pos + 4 > self.data.len) return error.InvalidModel;
+        const v = std.mem.readInt(u32, self.data[self.pos..][0..4], .little);
+        self.pos += 4;
+        return v;
+    }
+    fn readU64(self: *Reader) !u64 {
+        if (self.pos + 8 > self.data.len) return error.InvalidModel;
+        const v = std.mem.readInt(u64, self.data[self.pos..][0..8], .little);
+        self.pos += 8;
+        return v;
+    }
+    fn readStr(self: *Reader) ![]const u8 {
+        const len_u64 = try self.readU64();
+        if (len_u64 > 16 * 1024 * 1024) return error.InvalidModel;
+        const len: usize = @intCast(len_u64);
+        if (len > self.data.len - self.pos) return error.InvalidModel;
+        const s = self.data[self.pos .. self.pos + len];
+        self.pos += len;
+        return s;
+    }
+    fn skipValue(self: *Reader, vtype: u32) !void {
+        switch (vtype) {
+            0, 1, 7 => _ = try self.readU8(),
+            2, 3 => _ = try self.readU16(),
+            4, 5, 6 => _ = try self.readU32(),
+            8 => _ = try self.readStr(),
+            9 => {
+                const elem_type = try self.readU32();
+                const count = try self.readU64();
+                if (count > 1_000_000) return error.InvalidModel;
+                for (0..@intCast(count)) |_| try self.skipValue(elem_type);
+            },
+            10, 11, 12 => _ = try self.readU64(),
+            else => return error.InvalidModel,
+        }
+    }
+};
+
+pub fn parse(allocator: std.mem.Allocator, bytes: []const u8) !ParsedGguf {
+    if (!isGguf(bytes) or bytes.len < 24 or bytes.len > max_file_bytes) return error.InvalidModel;
+    var r = Reader{ .data = bytes, .pos = 4 };
+    const version = try r.readU32();
+    if (version < 2 or version > 3) return error.UnsupportedFormat;
+    const tensor_count_u64 = try r.readU64();
+    const kv_count_u64 = try r.readU64();
+    if (tensor_count_u64 > 32_768 or kv_count_u64 > 32_768) return error.InvalidModel;
+
+    var metadata = std.StringHashMap(MetaValue).init(allocator);
+    errdefer metadata.deinit();
+    var tensors = std.StringHashMap(TensorInfo).init(allocator);
+    errdefer tensors.deinit();
+
+    var alignment: usize = default_alignment;
+
+    for (0..@intCast(kv_count_u64)) |_| {
+        const key = try r.readStr();
+        const vtype = try r.readU32();
+        const val: MetaValue = switch (vtype) {
+            0 => .{ .u8 = try r.readU8() },
+            1 => .{ .i8 = @bitCast(try r.readU8()) },
+            2 => .{ .u16 = try r.readU16() },
+            3 => .{ .i16 = @bitCast(try r.readU16()) },
+            4 => .{ .u32 = try r.readU32() },
+            5 => .{ .i32 = @bitCast(try r.readU32()) },
+            6 => .{ .f32 = @bitCast(try r.readU32()) },
+            7 => .{ .bool = (try r.readU8()) != 0 },
+            8 => .{ .string = try r.readStr() },
+            9 => blk: {
+                const elem_type = try r.readU32();
+                const count = try r.readU64();
+                if (count > 1_000_000) return error.InvalidModel;
+                for (0..@intCast(count)) |_| try r.skipValue(elem_type);
+                break :blk .skipped_array;
+            },
+            10 => .{ .u64 = try r.readU64() },
+            11 => .{ .i64 = @bitCast(try r.readU64()) },
+            12 => .{ .f64 = @bitCast(try r.readU64()) },
+            else => return error.InvalidModel,
+        };
+        if (std.mem.eql(u8, key, "general.alignment")) {
+            const a_val: usize = switch (val) {
+                .u32 => |v| v,
+                .u64 => |v| @intCast(v),
+                else => default_alignment,
+            };
+            if (a_val == 0 or (a_val & (a_val - 1)) != 0 or a_val > 4096) return error.InvalidModel;
+            alignment = a_val;
+        }
+        try metadata.put(key, val);
+    }
+
+    const tensor_count: usize = @intCast(tensor_count_u64);
+    var infos = try allocator.alloc(TensorInfo, tensor_count);
+    defer allocator.free(infos);
+
+    for (0..tensor_count) |i| {
+        const name = try r.readStr();
+        const n_dims_u32 = try r.readU32();
+        if (n_dims_u32 == 0 or n_dims_u32 > 4) return error.InvalidModel;
+        const n_dims: usize = @intCast(n_dims_u32);
+        var ne = [4]usize{ 1, 1, 1, 1 };
+        var numel: u64 = 1;
+        for (0..n_dims) |d| {
+            const dim_u64 = try r.readU64();
+            if (dim_u64 == 0 or dim_u64 > 1_000_000_000) return error.InvalidModel;
+            ne[d] = @intCast(dim_u64);
+            const mul = @mulWithOverflow(numel, dim_u64);
+            if (mul[1] != 0) return error.InvalidModel;
+            numel = mul[0];
+        }
+        const qtype = try quant.QuantType.fromGgmlType(try r.readU32());
+        const offset_u64 = try r.readU64();
+        const cols = ne[0];
+        const rows: usize = @intCast(numel / cols);
+        const byte_len_mul = @mulWithOverflow(@as(u64, rows), @as(u64, qtype.rowBytes(cols)));
+        if (byte_len_mul[1] != 0) return error.InvalidModel;
+        infos[i] = .{
+            .name = name,
+            .n_dims = n_dims,
+            .ne = ne,
+            .qtype = qtype,
+            .offset = @intCast(offset_u64),
+            .byte_len = @intCast(byte_len_mul[0]),
+        };
+    }
+
+    const data_base = std.mem.alignForward(usize, r.pos, alignment);
+    if (data_base > bytes.len) return error.InvalidModel;
+    const payload_len = bytes.len - data_base;
+
+    for (infos) |info| {
+        if (info.offset > payload_len or info.byte_len > payload_len - info.offset) return error.InvalidModel;
+        try tensors.put(info.name, info);
+    }
+
+    return .{
+        .version = version,
+        .alignment = alignment,
+        .data_base = data_base,
+        .bytes = bytes,
+        .metadata = metadata,
+        .tensors = tensors,
+    };
+}
+
+pub const WriteMeta = struct {
+    key: []const u8,
+    value: MetaValue,
+};
+
+pub const WriteTensor = struct {
+    name: []const u8,
+    ne: []const usize, // GGML dimension order: ne[0] = innermost (cols), ne[1] = rows, ...
+    qtype: quant.QuantType,
+    data: []const u8,
+};
+
+pub fn writeToBytes(
+    allocator: std.mem.Allocator,
+    meta: []const WriteMeta,
+    tensors: []const WriteTensor,
+) ![]u8 {
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(allocator);
+
+    try buf.appendSlice(allocator, &GGUF_MAGIC);
+    try appendInt(&buf, allocator, u32, 3);
+    try appendInt(&buf, allocator, u64, tensors.len);
+    try appendInt(&buf, allocator, u64, meta.len);
+
+    for (meta) |kv| {
+        try appendStr(&buf, allocator, kv.key);
+        switch (kv.value) {
+            .u8 => |v| {
+                try appendInt(&buf, allocator, u32, 0);
+                try buf.append(allocator, v);
+            },
+            .i8 => |v| {
+                try appendInt(&buf, allocator, u32, 1);
+                try buf.append(allocator, @bitCast(v));
+            },
+            .u16 => |v| {
+                try appendInt(&buf, allocator, u32, 2);
+                try appendInt(&buf, allocator, u16, v);
+            },
+            .i16 => |v| {
+                try appendInt(&buf, allocator, u32, 3);
+                try appendInt(&buf, allocator, i16, v);
+            },
+            .u32 => |v| {
+                try appendInt(&buf, allocator, u32, 4);
+                try appendInt(&buf, allocator, u32, v);
+            },
+            .i32 => |v| {
+                try appendInt(&buf, allocator, u32, 5);
+                try appendInt(&buf, allocator, i32, v);
+            },
+            .f32 => |v| {
+                try appendInt(&buf, allocator, u32, 6);
+                try appendInt(&buf, allocator, u32, @bitCast(v));
+            },
+            .bool => |v| {
+                try appendInt(&buf, allocator, u32, 7);
+                try buf.append(allocator, if (v) 1 else 0);
+            },
+            .string => |s| {
+                try appendInt(&buf, allocator, u32, 8);
+                try appendStr(&buf, allocator, s);
+            },
+            .u64 => |v| {
+                try appendInt(&buf, allocator, u32, 10);
+                try appendInt(&buf, allocator, u64, v);
+            },
+            .i64 => |v| {
+                try appendInt(&buf, allocator, u32, 11);
+                try appendInt(&buf, allocator, i64, v);
+            },
+            .f64 => |v| {
+                try appendInt(&buf, allocator, u32, 12);
+                try appendInt(&buf, allocator, u64, @bitCast(v));
+            },
+            .skipped_array => return error.UnsupportedFormat,
+        }
+    }
+
+    var rel_off: usize = 0;
+    for (tensors) |t| {
+        try appendStr(&buf, allocator, t.name);
+        try appendInt(&buf, allocator, u32, @intCast(t.ne.len));
+        for (t.ne) |d| try appendInt(&buf, allocator, u64, d);
+        try appendInt(&buf, allocator, u32, @backingInt(t.qtype));
+        try appendInt(&buf, allocator, u64, rel_off);
+        rel_off = std.mem.alignForward(usize, rel_off + t.data.len, default_alignment);
+    }
+
+    // Pad header to alignment
+    const aligned_hdr = std.mem.alignForward(usize, buf.items.len, default_alignment);
+    while (buf.items.len < aligned_hdr) try buf.append(allocator, 0);
+
+    for (tensors) |t| {
+        try buf.appendSlice(allocator, t.data);
+        const next_aligned = std.mem.alignForward(usize, buf.items.len - aligned_hdr, default_alignment);
+        while (buf.items.len - aligned_hdr < next_aligned) try buf.append(allocator, 0);
+    }
+
+    return buf.toOwnedSlice(allocator);
+}
+
+fn appendInt(buf: *std.ArrayList(u8), allocator: std.mem.Allocator, comptime T: type, v: T) !void {
+    var b: [@sizeOf(T)]u8 = undefined;
+    std.mem.writeInt(T, &b, v, .little);
+    try buf.appendSlice(allocator, &b);
+}
+
+fn appendStr(buf: *std.ArrayList(u8), allocator: std.mem.Allocator, s: []const u8) !void {
+    try appendInt(buf, allocator, u64, s.len);
+    try buf.appendSlice(allocator, s);
+}
+
+test "GGUF writeToBytes -> parse round-trip with Q8_0 weights" {
+    const a = std.testing.allocator;
+    var row_f32: [32]f32 = undefined;
+    for (0..32) |i| row_f32[i] = @as(f32, @floatFromInt(@as(i32, @intCast(i)) - 16)) * 0.25;
+    var q8_buf: [34]u8 = undefined;
+    quant.quantizeRowQ8_0(&row_f32, &q8_buf);
+
+    const bytes = try writeToBytes(a, &.{
+        .{ .key = "general.architecture", .value = .{ .string = "kokoro" } },
+        .{ .key = "kokoro.sample_rate", .value = .{ .u32 = 24000 } },
+    }, &.{
+        .{ .name = "test.q8", .ne = &.{ 32, 1 }, .qtype = .q8_0, .data = &q8_buf },
+    });
+    defer a.free(bytes);
+
+    var parsed = try parse(a, bytes);
+    defer parsed.deinit();
+    try std.testing.expectEqual(@as(u32, 24000), parsed.metadata.get("kokoro.sample_rate").?.u32);
+    const out = try parsed.readF32Alloc(a, "test.q8");
+    defer a.free(out);
+    for (0..32) |i| try std.testing.expectApproxEqAbs(row_f32[i], out[i], 0.05);
+}

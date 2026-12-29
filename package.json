@@ -1,0 +1,33 @@
+{
+  "name": "zig-tensor",
+  "version": "0.1.0",
+  "description": "Pure-Zig tensor runtime: SIMD/Accelerate/Metal GEMM, GGML quantization, Conv1d/ConvTranspose1d, BiLSTM/GRU, AdaIN, STFT/iSTFT, safetensors/GGUF/GGML loaders, C99 ABI, and Bun FFI",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/zig-utils/zig-tensor.git"
+  },
+  "type": "module",
+  "module": "ts/index.ts",
+  "exports": {
+    ".": "./ts/index.ts"
+  },
+  "files": [
+    "LICENSE",
+    "README.md",
+    "build.zig",
+    "build.zig.zon",
+    "include",
+    "prebuilt",
+    "src",
+    "ts/index.ts"
+  ],
+  "scripts": {
+    "build:lib": "zig build lib -Doptimize=fast",
+    "test": "zig build test && zig build lib && bun test ts",
+    "check:pin": "bun scripts/check-pin.ts",
+    "release": "pantry release patch --yes",
+    "release:minor": "pantry release minor --yes",
+    "release:major": "pantry release major --yes"
+  }
+}
