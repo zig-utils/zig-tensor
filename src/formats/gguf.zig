@@ -57,6 +57,55 @@ pub const ParsedGguf = struct {
         self.tensors.deinit();
     }
 
+    pub fn getString(self: *const ParsedGguf, key: []const u8) ?[]const u8 {
+        const val = self.metadata.get(key) orelse return null;
+        return switch (val) {
+            .string => |s| s,
+            else => null,
+        };
+    }
+
+    pub fn getU32(self: *const ParsedGguf, key: []const u8) ?u32 {
+        const val = self.metadata.get(key) orelse return null;
+        return switch (val) {
+            .u32 => |v| v,
+            else => null,
+        };
+    }
+
+    pub fn getU64(self: *const ParsedGguf, key: []const u8) ?u64 {
+        const val = self.metadata.get(key) orelse return null;
+        return switch (val) {
+            .u64 => |v| v,
+            .u32 => |v| v,
+            else => null,
+        };
+    }
+
+    pub fn getI32(self: *const ParsedGguf, key: []const u8) ?i32 {
+        const val = self.metadata.get(key) orelse return null;
+        return switch (val) {
+            .i32 => |v| v,
+            else => null,
+        };
+    }
+
+    pub fn getF32(self: *const ParsedGguf, key: []const u8) ?f32 {
+        const val = self.metadata.get(key) orelse return null;
+        return switch (val) {
+            .f32 => |v| v,
+            else => null,
+        };
+    }
+
+    pub fn getBool(self: *const ParsedGguf, key: []const u8) ?bool {
+        const val = self.metadata.get(key) orelse return null;
+        return switch (val) {
+            .bool => |v| v,
+            else => null,
+        };
+    }
+
     pub fn rawSlice(self: *const ParsedGguf, info: TensorInfo) []const u8 {
         return self.bytes[self.data_base + info.offset .. self.data_base + info.offset + info.byte_len];
     }
@@ -65,10 +114,12 @@ pub const ParsedGguf = struct {
         const info = self.tensors.get(name) orelse return error.TensorNotFound;
         const n = info.numel();
         const cols = if (info.n_dims >= 1) info.ne[0] else 1;
+        if (cols % info.qtype.blockElements() != 0) return error.InvalidModel;
         const rows = if (cols > 0) n / cols else 0;
         const raw = self.rawSlice(info);
         const rb = info.qtype.rowBytes(cols);
-        if (raw.len < rows * rb) return error.InvalidModel;
+        const need = std.math.mul(usize, rows, rb) catch return error.InvalidModel;
+        if (raw.len < need) return error.InvalidModel;
         const out = try allocator.alloc(f32, n);
         for (0..rows) |r| {
             quant.dequantizeRow(info.qtype, raw[r * rb .. (r + 1) * rb], out[r * cols .. (r + 1) * cols]);
@@ -85,8 +136,9 @@ pub const ParsedGguf = struct {
         borrow: bool,
     ) !tensor_mod.WeightMatrix {
         const info = self.tensors.get(name) orelse return error.TensorNotFound;
+        if (cols % info.qtype.blockElements() != 0) return error.InvalidModel;
         const raw = self.rawSlice(info);
-        const expected = rows * info.qtype.rowBytes(cols);
+        const expected = std.math.mul(usize, rows, info.qtype.rowBytes(cols)) catch return error.InvalidModel;
         if (raw.len < expected) return error.InvalidModel;
         if (borrow) {
             return .{ .rows = rows, .cols = cols, .qtype = info.qtype, .bytes = raw[0..expected], .owned = false };
@@ -193,13 +245,13 @@ pub fn parse(allocator: std.mem.Allocator, bytes: []const u8) !ParsedGguf {
             else => return error.InvalidModel,
         };
         if (std.mem.eql(u8, key, "general.alignment")) {
-            const a_val: usize = switch (val) {
+            const a_u64: u64 = switch (val) {
                 .u32 => |v| v,
-                .u64 => |v| @intCast(v),
+                .u64 => |v| v,
                 else => default_alignment,
             };
-            if (a_val == 0 or (a_val & (a_val - 1)) != 0 or a_val > 4096) return error.InvalidModel;
-            alignment = a_val;
+            if (a_u64 == 0 or (a_u64 & (a_u64 - 1)) != 0 or a_u64 > 4096) return error.InvalidModel;
+            alignment = @intCast(a_u64);
         }
         try metadata.put(key, val);
     }
@@ -226,9 +278,10 @@ pub fn parse(allocator: std.mem.Allocator, bytes: []const u8) !ParsedGguf {
         const qtype = try quant.QuantType.fromGgmlType(try r.readU32());
         const offset_u64 = try r.readU64();
         const cols = ne[0];
+        if (cols % qtype.blockElements() != 0) return error.InvalidModel;
         const rows: usize = @intCast(numel / cols);
         const byte_len_mul = @mulWithOverflow(@as(u64, rows), @as(u64, qtype.rowBytes(cols)));
-        if (byte_len_mul[1] != 0) return error.InvalidModel;
+        if (byte_len_mul[1] != 0 or offset_u64 > bytes.len or byte_len_mul[0] > bytes.len) return error.InvalidModel;
         infos[i] = .{
             .name = name,
             .n_dims = n_dims,
@@ -340,6 +393,20 @@ pub fn writeToBytes(
 
     var rel_off: usize = 0;
     for (tensors) |t| {
+        if (t.ne.len == 0 or t.ne.len > 4) return error.InvalidArgument;
+        var numel: u64 = 1;
+        for (t.ne) |d| {
+            if (d == 0) return error.InvalidArgument;
+            const mul = @mulWithOverflow(numel, @as(u64, d));
+            if (mul[1] != 0) return error.InvalidArgument;
+            numel = mul[0];
+        }
+        const cols = t.ne[0];
+        if (cols % t.qtype.blockElements() != 0) return error.InvalidArgument;
+        const rows: u64 = numel / cols;
+        const expected = @mulWithOverflow(rows, @as(u64, t.qtype.rowBytes(cols)));
+        if (expected[1] != 0 or expected[0] != @as(u64, t.data.len)) return error.InvalidArgument;
+
         try appendStr(&buf, allocator, t.name);
         try appendInt(&buf, allocator, u32, @intCast(t.ne.len));
         for (t.ne) |d| try appendInt(&buf, allocator, u64, d);
@@ -389,8 +456,19 @@ test "GGUF writeToBytes -> parse round-trip with Q8_0 weights" {
 
     var parsed = try parse(a, bytes);
     defer parsed.deinit();
-    try std.testing.expectEqual(@as(u32, 24000), parsed.metadata.get("kokoro.sample_rate").?.u32);
+    try std.testing.expectEqualStrings("kokoro", parsed.getString("general.architecture").?);
+    try std.testing.expectEqual(@as(u32, 24000), parsed.getU32("kokoro.sample_rate").?);
+    try std.testing.expectEqual(@as(u64, 24000), parsed.getU64("kokoro.sample_rate").?);
+    try std.testing.expect(parsed.getF32("kokoro.sample_rate") == null);
     const out = try parsed.readF32Alloc(a, "test.q8");
     defer a.free(out);
     for (0..32) |i| try std.testing.expectApproxEqAbs(row_f32[i], out[i], 0.05);
+
+    // Invalid unaligned block size and mismatched payload length are rejected on write.
+    try std.testing.expectError(error.InvalidArgument, writeToBytes(a, &.{}, &.{
+        .{ .name = "bad.align", .ne = &.{ 30, 1 }, .qtype = .q8_0, .data = &q8_buf },
+    }));
+    try std.testing.expectError(error.InvalidArgument, writeToBytes(a, &.{}, &.{
+        .{ .name = "bad.len", .ne = &.{ 32, 1 }, .qtype = .q8_0, .data = q8_buf[0..10] },
+    }));
 }

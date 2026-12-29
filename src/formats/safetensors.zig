@@ -1,6 +1,7 @@
 //! Generic zero-copy HuggingFace `.safetensors` reader & writer (F32, F16, BF16).
 //! Completely model-agnostic: shared across `zig-asr`, `zig-tts`, and `zig-ocr`.
 const std = @import("std");
+const builtin = @import("builtin");
 const quant = @import("../quant.zig");
 const tensor_mod = @import("../Tensor.zig");
 
@@ -48,7 +49,7 @@ pub const ParsedSafetensors = struct {
         return self.bytes[self.data_base + entry.data_start .. self.data_base + entry.data_end];
     }
 
-    /// Read any F32/F16/BF16 tensor as an owned FP32 slice.
+    /// Read any F32/F16/BF16 tensor as an owned FP32 slice (SIMD-accelerated).
     pub fn readF32Alloc(self: *const ParsedSafetensors, allocator: std.mem.Allocator, name: []const u8) ![]f32 {
         const entry = self.entries.get(name) orelse return error.TensorNotFound;
         const n = entry.numel();
@@ -58,17 +59,17 @@ pub const ParsedSafetensors = struct {
         switch (entry.dtype) {
             .f32 => {
                 if (raw.len < n * 4) return error.InvalidModel;
-                for (0..n) |i| {
-                    out[i] = @bitCast(std.mem.readInt(u32, raw[i * 4 ..][0..4], .little));
+                if (comptime builtin.cpu.arch.endian() == .little) {
+                    @memcpy(std.mem.sliceAsBytes(out), raw[0 .. n * 4]);
+                } else {
+                    for (0..n) |i| {
+                        out[i] = @bitCast(std.mem.readInt(u32, raw[i * 4 ..][0..4], .little));
+                    }
                 }
             },
-            .f16 => {
+            .f16, .bf16 => {
                 if (raw.len < n * 2) return error.InvalidModel;
-                for (0..n) |i| out[i] = quant.readF16(raw[i * 2 ..][0..2]);
-            },
-            .bf16 => {
-                if (raw.len < n * 2) return error.InvalidModel;
-                for (0..n) |i| out[i] = quant.readBF16(raw[i * 2 ..][0..2]);
+                quant.dequantizeRow(entry.dtype, raw[0 .. n * 2], out);
             },
             else => return error.UnsupportedDtype,
         }
@@ -250,6 +251,16 @@ pub fn writeToBytes(
 
     var offset: usize = 0;
     for (tensors) |t| {
+        if (t.shape.len > 8) return error.InvalidArgument;
+        var numel: u64 = 1;
+        for (t.shape) |d| {
+            const mul = @mulWithOverflow(numel, @as(u64, d));
+            if (mul[1] != 0) return error.InvalidArgument;
+            numel = mul[0];
+        }
+        const expected = @mulWithOverflow(numel, @as(u64, t.dtype.blockBytes()));
+        if (expected[1] != 0 or expected[0] != @as(u64, t.data.len)) return error.InvalidArgument;
+
         if (!first) try header_buf.append(allocator, ',');
         first = false;
         try appendJsonStr(&header_buf, allocator, t.name);
@@ -290,9 +301,17 @@ fn appendJsonStr(buf: *std.ArrayList(u8), allocator: std.mem.Allocator, s: []con
     for (s) |c| switch (c) {
         '"' => try buf.appendSlice(allocator, "\\\""),
         '\\' => try buf.appendSlice(allocator, "\\\\"),
+        '\x08' => try buf.appendSlice(allocator, "\\b"),
+        '\x0c' => try buf.appendSlice(allocator, "\\f"),
         '\n' => try buf.appendSlice(allocator, "\\n"),
         '\r' => try buf.appendSlice(allocator, "\\r"),
         '\t' => try buf.appendSlice(allocator, "\\t"),
+        0x00...0x07, 0x0b, 0x0e...0x1f => {
+            var esc: [6]u8 = undefined;
+            const hex = "0123456789abcdef";
+            esc = .{ '\\', 'u', '0', '0', hex[c >> 4], hex[c & 0x0f] };
+            try buf.appendSlice(allocator, &esc);
+        },
         else => try buf.append(allocator, c),
     };
     try buf.append(allocator, '"');
@@ -316,4 +335,42 @@ test "safetensors writeToBytes -> parseHeader round-trip" {
     const read_back = try parsed.readF32Alloc(a, "w.weight");
     defer a.free(read_back);
     try std.testing.expectEqualSlices(f32, &vals, read_back);
+}
+
+test "safetensors F16/BF16 round-trip, control-char escaping, and length validation" {
+    const a = std.testing.allocator;
+    var vals: [16]f32 = undefined;
+    for (&vals, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast(i)) - 8)) * 0.5;
+    var f16_buf: [32]u8 = undefined;
+    var bf16_buf: [32]u8 = undefined;
+    quant.quantizeRowF16(&vals, &f16_buf);
+    quant.quantizeRowBF16(&vals, &bf16_buf);
+    const shape = [_]usize{ 2, 8 };
+
+    try std.testing.expectError(error.InvalidArgument, writeToBytes(a, &.{.{
+        .name = "bad",
+        .dtype = .f16,
+        .shape = &shape,
+        .data = f16_buf[0..10],
+    }}, &.{}));
+
+    const bytes = try writeToBytes(a, &.{
+        .{ .name = "w_f16", .dtype = .f16, .shape = &shape, .data = &f16_buf },
+        .{ .name = "w_bf16", .dtype = .bf16, .shape = &shape, .data = &bf16_buf },
+    }, &.{
+        .{ .key = "note", .value = "a\x00b\x08c\x0cd\x1be\"\\" },
+    });
+    defer a.free(bytes);
+
+    var parsed = try parseHeader(a, bytes);
+    defer parsed.deinit(a);
+    try std.testing.expectEqualStrings("a\x00b\x08c\x0cd\x1be\"\\", parsed.metadata.get("note").?);
+    const r_f16 = try parsed.readF32Alloc(a, "w_f16");
+    defer a.free(r_f16);
+    const r_bf16 = try parsed.readF32Alloc(a, "w_bf16");
+    defer a.free(r_bf16);
+    for (vals, r_f16, r_bf16) |want, got16, gotbf| {
+        try std.testing.expectApproxEqAbs(want, got16, 1e-3);
+        try std.testing.expectApproxEqAbs(want, gotbf, 2e-2);
+    }
 }
