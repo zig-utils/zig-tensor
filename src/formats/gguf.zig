@@ -13,6 +13,50 @@ pub fn isGguf(bytes: []const u8) bool {
     return bytes.len >= 4 and std.mem.eql(u8, bytes[0..4], &GGUF_MAGIC);
 }
 
+/// Zero-copy view of a parsed GGUF array metadata payload (`vtype == 9`).
+pub const ArrayMeta = struct {
+    elem_type: u32,
+    count: usize,
+    /// Raw little-endian bytes of all `count` elements (without the `elem_type`/`count` prefix).
+    raw: []const u8,
+
+    pub fn readStringsAlloc(self: ArrayMeta, allocator: std.mem.Allocator) ![][]const u8 {
+        if (self.elem_type != 8) return error.InvalidModel;
+        const out = try allocator.alloc([]const u8, self.count);
+        errdefer allocator.free(out);
+        var r = Reader{ .data = self.raw, .pos = 0 };
+        for (0..self.count) |i| out[i] = try r.readStr();
+        return out;
+    }
+
+    pub fn readF32Alloc(self: ArrayMeta, allocator: std.mem.Allocator) ![]f32 {
+        if (self.elem_type != 6) return error.InvalidModel;
+        const out = try allocator.alloc(f32, self.count);
+        errdefer allocator.free(out);
+        var r = Reader{ .data = self.raw, .pos = 0 };
+        for (0..self.count) |i| out[i] = @bitCast(try r.readU32());
+        return out;
+    }
+
+    pub fn readI32Alloc(self: ArrayMeta, allocator: std.mem.Allocator) ![]i32 {
+        if (self.elem_type != 5) return error.InvalidModel;
+        const out = try allocator.alloc(i32, self.count);
+        errdefer allocator.free(out);
+        var r = Reader{ .data = self.raw, .pos = 0 };
+        for (0..self.count) |i| out[i] = @bitCast(try r.readU32());
+        return out;
+    }
+
+    pub fn readU32Alloc(self: ArrayMeta, allocator: std.mem.Allocator) ![]u32 {
+        if (self.elem_type != 4) return error.InvalidModel;
+        const out = try allocator.alloc(u32, self.count);
+        errdefer allocator.free(out);
+        var r = Reader{ .data = self.raw, .pos = 0 };
+        for (0..self.count) |i| out[i] = try r.readU32();
+        return out;
+    }
+};
+
 pub const MetaValue = union(enum) {
     u8: u8,
     i8: i8,
@@ -26,7 +70,11 @@ pub const MetaValue = union(enum) {
     u64: u64,
     i64: i64,
     f64: f64,
-    skipped_array: void,
+    array: ArrayMeta,
+    string_array: []const []const u8,
+    f32_array: []const f32,
+    i32_array: []const i32,
+    u32_array: []const u32,
 };
 
 pub const TensorInfo = struct {
@@ -102,6 +150,14 @@ pub const ParsedGguf = struct {
         const val = self.metadata.get(key) orelse return null;
         return switch (val) {
             .bool => |v| v,
+            else => null,
+        };
+    }
+
+    pub fn getArray(self: *const ParsedGguf, key: []const u8) ?ArrayMeta {
+        const val = self.metadata.get(key) orelse return null;
+        return switch (val) {
+            .array => |a| a,
             else => null,
         };
     }
@@ -236,8 +292,13 @@ pub fn parse(allocator: std.mem.Allocator, bytes: []const u8) !ParsedGguf {
                 const elem_type = try r.readU32();
                 const count = try r.readU64();
                 if (count > 1_000_000) return error.InvalidModel;
+                const raw_start = r.pos;
                 for (0..@intCast(count)) |_| try r.skipValue(elem_type);
-                break :blk .skipped_array;
+                break :blk .{ .array = .{
+                    .elem_type = elem_type,
+                    .count = @intCast(count),
+                    .raw = r.data[raw_start..r.pos],
+                } };
             },
             10 => .{ .u64 = try r.readU64() },
             11 => .{ .i64 = @bitCast(try r.readU64()) },
@@ -387,7 +448,36 @@ pub fn writeToBytes(
                 try appendInt(&buf, allocator, u32, 12);
                 try appendInt(&buf, allocator, u64, @bitCast(v));
             },
-            .skipped_array => return error.UnsupportedFormat,
+            .array => |arr| {
+                try appendInt(&buf, allocator, u32, 9);
+                try appendInt(&buf, allocator, u32, arr.elem_type);
+                try appendInt(&buf, allocator, u64, arr.count);
+                try buf.appendSlice(allocator, arr.raw);
+            },
+            .string_array => |items| {
+                try appendInt(&buf, allocator, u32, 9);
+                try appendInt(&buf, allocator, u32, 8);
+                try appendInt(&buf, allocator, u64, items.len);
+                for (items) |s| try appendStr(&buf, allocator, s);
+            },
+            .f32_array => |items| {
+                try appendInt(&buf, allocator, u32, 9);
+                try appendInt(&buf, allocator, u32, 6);
+                try appendInt(&buf, allocator, u64, items.len);
+                for (items) |v| try appendInt(&buf, allocator, u32, @bitCast(v));
+            },
+            .i32_array => |items| {
+                try appendInt(&buf, allocator, u32, 9);
+                try appendInt(&buf, allocator, u32, 5);
+                try appendInt(&buf, allocator, u64, items.len);
+                for (items) |v| try appendInt(&buf, allocator, i32, v);
+            },
+            .u32_array => |items| {
+                try appendInt(&buf, allocator, u32, 9);
+                try appendInt(&buf, allocator, u32, 4);
+                try appendInt(&buf, allocator, u64, items.len);
+                for (items) |v| try appendInt(&buf, allocator, u32, v);
+            },
         }
     }
 
@@ -449,6 +539,8 @@ test "GGUF writeToBytes -> parse round-trip with Q8_0 weights" {
     const bytes = try writeToBytes(a, &.{
         .{ .key = "general.architecture", .value = .{ .string = "kokoro" } },
         .{ .key = "kokoro.sample_rate", .value = .{ .u32 = 24000 } },
+        .{ .key = "tokenizer.ggml.tokens", .value = .{ .string_array = &.{ "<pad>", "hello", "world" } } },
+        .{ .key = "tokenizer.ggml.scores", .value = .{ .f32_array = &.{ 0.0, -1.5, -2.25 } } },
     }, &.{
         .{ .name = "test.q8", .ne = &.{ 32, 1 }, .qtype = .q8_0, .data = &q8_buf },
     });
@@ -460,6 +552,27 @@ test "GGUF writeToBytes -> parse round-trip with Q8_0 weights" {
     try std.testing.expectEqual(@as(u32, 24000), parsed.getU32("kokoro.sample_rate").?);
     try std.testing.expectEqual(@as(u64, 24000), parsed.getU64("kokoro.sample_rate").?);
     try std.testing.expect(parsed.getF32("kokoro.sample_rate") == null);
+    const toks = try parsed.getArray("tokenizer.ggml.tokens").?.readStringsAlloc(a);
+    defer a.free(toks);
+    try std.testing.expectEqual(@as(usize, 3), toks.len);
+    try std.testing.expectEqualStrings("hello", toks[1]);
+    const scores = try parsed.getArray("tokenizer.ggml.scores").?.readF32Alloc(a);
+    defer a.free(scores);
+    try std.testing.expectApproxEqAbs(@as(f32, -2.25), scores[2], 1e-6);
+
+    // Zero-copy array passthrough round-trip (preserves tokenizer arrays on re-quantize!)
+    const bytes2 = try writeToBytes(a, &.{
+        .{ .key = "tokenizer.ggml.tokens", .value = parsed.metadata.get("tokenizer.ggml.tokens").? },
+    }, &.{
+        .{ .name = "test.q8", .ne = &.{ 32, 1 }, .qtype = .q8_0, .data = &q8_buf },
+    });
+    defer a.free(bytes2);
+    var parsed2 = try parse(a, bytes2);
+    defer parsed2.deinit();
+    const toks2 = try parsed2.getArray("tokenizer.ggml.tokens").?.readStringsAlloc(a);
+    defer a.free(toks2);
+    try std.testing.expectEqualStrings("world", toks2[2]);
+
     const out = try parsed.readF32Alloc(a, "test.q8");
     defer a.free(out);
     for (0..32) |i| try std.testing.expectApproxEqAbs(row_f32[i], out[i], 0.05);

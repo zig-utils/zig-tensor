@@ -169,7 +169,6 @@ pub fn main(init: std.process.Init) !void {
                 var mit = parsed.metadata.iterator();
                 while (mit.next()) |kv| {
                     if (std.mem.eql(u8, kv.key_ptr.*, "general.quantizer")) continue;
-                    if (kv.value_ptr.* == .skipped_array) continue;
                     try write_meta.append(arena, .{ .key = kv.key_ptr.*, .value = kv.value_ptr.* });
                 }
                 var tit = parsed.tensors.iterator();
