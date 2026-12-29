@@ -1,4 +1,5 @@
-//! Deterministic fuzzing for `zig-tensor` parsers (`safetensors`, `gguf`) and quantizers.
+//! Deterministic fuzzing for `zig-tensor` parsers (`safetensors`, `gguf`), quantizers,
+//! neural activations, and spectral DSP primitives.
 const std = @import("std");
 const tensor = @import("tensor");
 
@@ -28,15 +29,90 @@ pub fn main(init: std.process.Init) !void {
 
         if (tensor.formats.gguf.parse(init.gpa, buf[0..len])) |parsed_val| {
             var p = parsed_val;
-            p.deinit();
+            defer p.deinit();
+            var it = p.tensors.iterator();
+            var checked: usize = 0;
+            while (it.next()) |kv| {
+                if (checked >= 4) break;
+                checked += 1;
+                if (kv.value_ptr.numel() <= 4096) {
+                    if (p.readF32Alloc(init.gpa, kv.key_ptr.*)) |vals| {
+                        init.gpa.free(vals);
+                    } else |_| {}
+                }
+            }
         } else |_| {}
 
         if (tensor.formats.safetensors.parseHeader(init.gpa, buf[0..len])) |parsed_val| {
             var p = parsed_val;
-            p.deinit(init.gpa);
+            defer p.deinit(init.gpa);
+            var it = p.entries.iterator();
+            var checked: usize = 0;
+            while (it.next()) |kv| {
+                if (checked >= 4) break;
+                checked += 1;
+                if (kv.value_ptr.numel() <= 4096) {
+                    if (p.readF32Alloc(init.gpa, kv.key_ptr.*)) |vals| {
+                        init.gpa.free(vals);
+                    } else |_| {}
+                }
+            }
         } else |_| {}
 
         _ = tensor.formats.ggml.detectFormat(buf[0..len]);
+
+        // Quantizer & fused dot-product round-trip fuzzing
+        if ((iter & 15) == 0) {
+            var src: [64]f32 = undefined;
+            var x: [64]f32 = undefined;
+            const scale: f32 = switch (iter & 48) {
+                0 => 1.0,
+                16 => 1e-4,
+                32 => 50.0,
+                else => 0.0,
+            };
+            for (0..64) |i| {
+                src[i] = (random.float(f32) * 2.0 - 1.0) * scale;
+                x[i] = (random.float(f32) * 2.0 - 1.0) * 2.0;
+            }
+            var x_q8: [2 * 34]u8 = undefined;
+            tensor.quant.quantizeRowQ8_0(&x, &x_q8);
+            const qtypes = [_]tensor.QuantType{ .f32, .f16, .bf16, .q8_0, .q4_0, .q4_1, .q5_0, .q5_1 };
+            const qt = qtypes[(iter >> 4) % qtypes.len];
+            var qbuf: [256]u8 = undefined;
+            var dq: [64]f32 = undefined;
+            try tensor.quant.quantizeRow(qt, &src, &qbuf);
+            const rb = qt.rowBytes(64);
+            tensor.quant.dequantizeRow(qt, qbuf[0..rb], &dq);
+            for (dq) |v| {
+                if (!std.math.isFinite(v)) return error.NonFiniteQuantOutput;
+            }
+            const d_f32 = tensor.quant.vecDot(qt, qbuf[0..rb], &x, null);
+            if (!std.math.isFinite(d_f32)) return error.NonFiniteDotOutput;
+            if (qt == .q8_0 or qt == .q4_0 or qt == .q4_1 or qt == .q5_0 or qt == .q5_1) {
+                const d_q8 = tensor.quant.vecDot(qt, qbuf[0..rb], &x, &x_q8);
+                if (!std.math.isFinite(d_q8)) return error.NonFiniteDotOutput;
+            }
+        }
+
+        // Activations & spectral DSP fuzzing
+        if ((iter & 31) == 0) {
+            const n = 1 + random.uintLessThan(usize, 64);
+            var vals: [64]f32 = undefined;
+            for (0..n) |i| vals[i] = (random.float(f32) * 2.0 - 1.0) * 20.0;
+            var s = vals;
+            tensor.ops.softmaxInplace(s[0..n]);
+            for (s[0..n]) |v| if (!std.math.isFinite(v) or v < 0.0) return error.InvalidSoftmax;
+            var g = vals;
+            tensor.ops.geluInplace(g[0..n]);
+            tensor.ops.siluInplace(g[0..n]);
+            for (g[0..n]) |v| if (!std.math.isFinite(v)) return error.NonFiniteActivation;
+            const flat = tensor.spectral.spectralFlatness(vals[0..n]);
+            if (!std.math.isFinite(flat) or flat < 0.0 or flat > 1.0) return error.InvalidFlatness;
+            tensor.spectral.preEmphasisInplace(vals[0..n], 0.97);
+            tensor.spectral.deEmphasisInplace(vals[0..n], 0.97);
+            for (vals[0..n]) |v| if (!std.math.isFinite(v)) return error.NonFiniteEmphasis;
+        }
     }
 
     std.debug.print("zig-tensor fuzz: {d} cases, seed {d}, ok\n", .{ iterations, seed });
