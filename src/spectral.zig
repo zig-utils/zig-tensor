@@ -562,7 +562,7 @@ pub fn logMelSpectrogram(
     return .{ .data = out, .n_mels = n_mels, .n_frames = s.n_frames };
 }
 
-fn hzToMel(hz: f64, scale: MelScale) f64 {
+pub fn hzToMel(hz: f64, scale: MelScale) f64 {
     return switch (scale) {
         .htk => 2595.0 * @log10(1.0 + hz / 700.0),
         .slaney => blk: {
@@ -575,7 +575,7 @@ fn hzToMel(hz: f64, scale: MelScale) f64 {
     };
 }
 
-fn melToHz(mel: f64, scale: MelScale) f64 {
+pub fn melToHz(mel: f64, scale: MelScale) f64 {
     return switch (scale) {
         .htk => 700.0 * (math.pow(f64, 10.0, mel / 2595.0) - 1.0),
         .slaney => blk: {
@@ -769,6 +769,259 @@ pub fn spectralFlatness(mag: []const f32) f32 {
     return @floatCast(math.clamp(geom / arith, 0.0, 1.0));
 }
 
+/// Orthonormal Type-II Discrete Cosine Transform (`out.len <= in.len`).
+pub fn dctType2(in: []const f32, out: []f32) void {
+    const n = in.len;
+    const m = @min(out.len, n);
+    if (n == 0 or m == 0) return;
+    const nf: f64 = @floatFromInt(n);
+    const s0 = @sqrt(1.0 / nf);
+    const sk = @sqrt(2.0 / nf);
+    const pi_over_n = math.pi / nf;
+    for (0..m) |k| {
+        const kf: f64 = @floatFromInt(k);
+        var sum: f64 = 0.0;
+        for (0..n) |i| {
+            sum += @as(f64, in[i]) * @cos(pi_over_n * (@as(f64, @floatFromInt(i)) + 0.5) * kf);
+        }
+        out[k] = @floatCast(sum * (if (k == 0) s0 else sk));
+    }
+}
+
+/// Compute Mel-Frequency Cepstral Coefficients `[n_mfcc, n_frames]` from mono PCM.
+pub fn mfcc(
+    allocator: std.mem.Allocator,
+    pcm: []const f32,
+    sample_rate: u32,
+    cfg: StftConfig,
+    n_mels: usize,
+    n_mfcc: usize,
+    fmin: f32,
+    fmax: ?f32,
+    scale: MelScale,
+) !struct { data: []f32, n_mfcc: usize, n_frames: usize } {
+    if (n_mfcc == 0 or n_mels == 0 or n_mfcc > n_mels) return error.InvalidArgument;
+    const lm = try logMelSpectrogram(allocator, pcm, sample_rate, cfg, n_mels, fmin, fmax, scale);
+    defer allocator.free(lm.data);
+
+    // Precompute orthonormal DCT-II basis [n_mfcc, n_mels] ONCE across all frames
+    const dct_basis = try allocator.alloc(f32, n_mfcc * n_mels);
+    defer allocator.free(dct_basis);
+    const nf: f64 = @floatFromInt(n_mels);
+    const s0 = @sqrt(1.0 / nf);
+    const sk = @sqrt(2.0 / nf);
+    const pi_over_n = math.pi / nf;
+    for (0..n_mfcc) |k| {
+        const sc = if (k == 0) s0 else sk;
+        const kf: f64 = @floatFromInt(k);
+        for (0..n_mels) |m| {
+            dct_basis[k * n_mels + m] = @floatCast(sc * @cos(pi_over_n * (@as(f64, @floatFromInt(m)) + 0.5) * kf));
+        }
+    }
+
+    const out = try allocator.alloc(f32, n_mfcc * lm.n_frames);
+    @memset(out, 0.0);
+    for (0..n_mfcc) |k| {
+        const out_row = out[k * lm.n_frames .. (k + 1) * lm.n_frames];
+        const brow = dct_basis[k * n_mels .. (k + 1) * n_mels];
+        for (0..n_mels) |m| {
+            const w = brow[m];
+            const wv: Vec = @splat(w);
+            const mrow = lm.data[m * lm.n_frames .. (m + 1) * lm.n_frames];
+            var f: usize = 0;
+            while (f + VecLen <= lm.n_frames) : (f += VecLen) {
+                out_row[f..][0..VecLen].* = @mulAdd(Vec, wv, mrow[f..][0..VecLen].*, out_row[f..][0..VecLen].*);
+            }
+            while (f < lm.n_frames) : (f += 1) out_row[f] += w * mrow[f];
+        }
+    }
+    return .{ .data = out, .n_mfcc = n_mfcc, .n_frames = lm.n_frames };
+}
+
+/// Convert power spectrogram to decibels in-place: `10 * log10(max(x, 1e-10) / ref)`.
+/// When `top_db` is set, clamps floor to `max(db) - top_db` (matching `librosa.power_to_db`).
+pub fn powerToDbInplace(x: []f32, ref: f32, top_db: ?f32) void {
+    if (x.len == 0) return;
+    const inv_ref: f64 = 1.0 / @max(@as(f64, ref), 1e-10);
+    var max_db: f32 = -math.inf(f32);
+    for (x) |*v| {
+        const p = @max(@as(f64, v.*), 1e-10);
+        const db: f32 = @floatCast(10.0 * @log10(p * inv_ref));
+        v.* = db;
+        if (db > max_db) max_db = db;
+    }
+    if (top_db) |tdb| {
+        if (tdb > 0.0 and math.isFinite(max_db)) {
+            const floor_db = max_db - tdb;
+            const fv: Vec = @splat(floor_db);
+            var i: usize = 0;
+            while (i + VecLen <= x.len) : (i += VecLen) {
+                const cur: Vec = x[i..][0..VecLen].*;
+                x[i..][0..VecLen].* = @max(cur, fv);
+            }
+            while (i < x.len) : (i += 1) {
+                if (x[i] < floor_db) x[i] = floor_db;
+            }
+        }
+    }
+}
+
+/// Convert decibels back to power in-place: `ref * 10^(x / 10)`.
+pub fn dbToPowerInplace(x: []f32, ref: f32) void {
+    const r: f64 = ref;
+    for (x) |*v| {
+        v.* = @floatCast(r * math.pow(f64, 10.0, @as(f64, v.*) * 0.1));
+    }
+}
+
+/// SIMD Root-Mean-Square energy of an audio signal.
+pub fn rmsEnergy(pcm: []const f32) f32 {
+    if (pcm.len == 0) return 0.0;
+    var sq_v: @Vector(4, f64) = @splat(0.0);
+    var i: usize = 0;
+    while (i + 4 <= pcm.len) : (i += 4) {
+        const fv: @Vector(4, f32) = pcm[i..][0..4].*;
+        const dv: @Vector(4, f64) = fv;
+        sq_v = @mulAdd(@Vector(4, f64), dv, dv, sq_v);
+    }
+    var sq: f64 = @reduce(.Add, sq_v);
+    while (i < pcm.len) : (i += 1) {
+        const d: f64 = pcm[i];
+        sq += d * d;
+    }
+    return @floatCast(@sqrt(sq / @as(f64, @floatFromInt(pcm.len))));
+}
+
+/// Zero-crossing rate in `[0, 1]` (fraction of adjacent samples that change sign).
+pub fn zeroCrossingRate(pcm: []const f32) f32 {
+    if (pcm.len <= 1) return 0.0;
+    var crossings: usize = 0;
+    for (1..pcm.len) |i| {
+        if ((pcm[i - 1] >= 0.0 and pcm[i] < 0.0) or (pcm[i - 1] < 0.0 and pcm[i] >= 0.0)) {
+            crossings += 1;
+        }
+    }
+    return @floatCast(@as(f64, @floatFromInt(crossings)) / @as(f64, @floatFromInt(pcm.len - 1)));
+}
+
+/// Peak-normalize PCM audio in-place to `target_peak` (e.g. `0.95`). Returns original peak amplitude.
+pub fn peakNormalizeInplace(pcm: []f32, target_peak: f32) f32 {
+    if (pcm.len == 0 or target_peak <= 0.0) return 0.0;
+    var pv: Vec = @splat(0.0);
+    var i: usize = 0;
+    while (i + VecLen <= pcm.len) : (i += VecLen) {
+        const xv: Vec = pcm[i..][0..VecLen].*;
+        pv = @max(pv, @abs(xv));
+    }
+    var peak: f32 = @reduce(.Max, pv);
+    while (i < pcm.len) : (i += 1) {
+        const av = @abs(pcm[i]);
+        if (av > peak) peak = av;
+    }
+    if (peak <= 1e-9 or !math.isFinite(peak)) return peak;
+    const gain = target_peak / peak;
+    const gv: Vec = @splat(gain);
+    i = 0;
+    while (i + VecLen <= pcm.len) : (i += VecLen) {
+        const xv: Vec = pcm[i..][0..VecLen].*;
+        pcm[i..][0..VecLen].* = xv * gv;
+    }
+    while (i < pcm.len) : (i += 1) pcm[i] *= gain;
+    return peak;
+}
+
+/// Zero-copy trim of leading and trailing frames whose RMS falls below `threshold_db` (e.g. `-40.0` dB).
+pub fn trimSilence(pcm: []const f32, threshold_db: f32, frame_len_raw: usize) []const f32 {
+    if (pcm.len == 0) return pcm;
+    const frame_len = @max(1, @min(frame_len_raw, pcm.len));
+    const lin_thresh: f32 = @floatCast(math.pow(f64, 10.0, @as(f64, threshold_db) / 20.0));
+
+    var start: usize = 0;
+    while (start < pcm.len) : (start += frame_len) {
+        const end = @min(pcm.len, start + frame_len);
+        if (rmsEnergy(pcm[start..end]) >= lin_thresh) break;
+    }
+    if (start >= pcm.len) return pcm[0..0];
+
+    var end: usize = pcm.len;
+    while (end > start) {
+        const seg_start = if (end > start + frame_len) end - frame_len else start;
+        if (rmsEnergy(pcm[seg_start..end]) >= lin_thresh) break;
+        end = seg_start;
+    }
+    return pcm[start..end];
+}
+
+/// YIN fundamental frequency (F0) estimator with cumulative mean normalized difference and
+/// parabolic sub-sample interpolation. Returns `null` for unvoiced/silent frames.
+pub fn estimatePitchYin(
+    allocator: std.mem.Allocator,
+    frame: []const f32,
+    sample_rate: u32,
+    fmin: f32,
+    fmax: f32,
+    threshold: f32,
+) !?f32 {
+    if (sample_rate == 0 or fmin <= 0.0 or fmax <= fmin) return error.InvalidArgument;
+    const sr: f64 = @floatFromInt(sample_rate);
+    const tau_min: usize = @max(2, @as(usize, @intFromFloat(@floor(sr / @as(f64, fmax)))));
+    const tau_max_raw: usize = @as(usize, @intFromFloat(@ceil(sr / @as(f64, fmin))));
+    const half_n = frame.len / 2;
+    const tau_max = @min(tau_max_raw, half_n);
+    if (tau_min >= tau_max or half_n < 4) return null;
+
+    const cmndf = try allocator.alloc(f32, tau_max + 1);
+    defer allocator.free(cmndf);
+    cmndf[0] = 1.0;
+
+    var running_sum: f64 = 0.0;
+    for (1..tau_max + 1) |tau| {
+        var diff_v: Vec = @splat(0.0);
+        var j: usize = 0;
+        while (j + VecLen <= half_n) : (j += VecLen) {
+            const a: Vec = frame[j..][0..VecLen].*;
+            const b: Vec = frame[j + tau ..][0..VecLen].*;
+            const d = a - b;
+            diff_v = @mulAdd(Vec, d, d, diff_v);
+        }
+        var diff: f64 = @reduce(.Add, diff_v);
+        while (j < half_n) : (j += 1) {
+            const d = @as(f64, frame[j]) - @as(f64, frame[j + tau]);
+            diff += d * d;
+        }
+        running_sum += diff;
+        cmndf[tau] = if (running_sum > 1e-12)
+            @floatCast(diff * @as(f64, @floatFromInt(tau)) / running_sum)
+        else
+            1.0;
+    }
+
+    var best_tau: ?usize = null;
+    var tau = tau_min;
+    while (tau <= tau_max) : (tau += 1) {
+        if (cmndf[tau] < threshold) {
+            while (tau + 1 <= tau_max and cmndf[tau + 1] < cmndf[tau]) : (tau += 1) {}
+            best_tau = tau;
+            break;
+        }
+    }
+    const t0 = best_tau orelse return null;
+
+    // Parabolic interpolation around local minimum t0
+    var refined_tau: f64 = @floatFromInt(t0);
+    if (t0 > tau_min and t0 < tau_max) {
+        const s0: f64 = cmndf[t0 - 1];
+        const s1: f64 = cmndf[t0];
+        const s2: f64 = cmndf[t0 + 1];
+        const denom = 2.0 * (s0 - 2.0 * s1 + s2);
+        if (@abs(denom) > 1e-12) {
+            refined_tau += math.clamp((s0 - s2) / denom, -0.5, 0.5);
+        }
+    }
+    if (refined_tau <= 0.0) return null;
+    return @floatCast(sr / refined_tau);
+}
+
 test "preEmphasis and deEmphasis invert exactly and spectralFlatness separates tone vs noise" {
     var x = [_]f32{ 0.1, -0.4, 0.8, 0.25, -0.6, 0.5, -0.1, 0.3 };
     const orig = x;
@@ -883,4 +1136,54 @@ test "makeWindow kinds, zero-length FFT errors, and logMelSpectrogram parity" {
         max_err = @max(max_err, @abs(down[i] - want));
     }
     try std.testing.expect(max_err < 0.015);
+}
+
+test "MFCC, DCT-II Parseval energy, power/dB, RMS/ZCR, peakNormalize, trimSilence, and YIN pitch" {
+    const a = std.testing.allocator;
+
+    // Orthonormal DCT-II preserves L2 energy (Parseval's theorem)
+    const sig = [_]f32{ 1.0, -2.0, 0.5, 3.0, -1.5, 2.5, 0.0, -0.5 };
+    var dct_out: [8]f32 = undefined;
+    dctType2(&sig, &dct_out);
+    var e_in: f32 = 0.0;
+    var e_out: f32 = 0.0;
+    for (sig, dct_out) |x, y| {
+        e_in += x * x;
+        e_out += y * y;
+    }
+    try std.testing.expectApproxEqAbs(e_in, e_out, 1e-4);
+
+    // powerToDb -> dbToPower round-trip
+    var pwr = [_]f32{ 0.01, 0.1, 1.0, 10.0, 100.0 };
+    const pwr_orig = pwr;
+    powerToDbInplace(&pwr, 1.0, null);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), pwr[2], 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 20.0), pwr[4], 1e-4);
+    dbToPowerInplace(&pwr, 1.0);
+    for (pwr_orig, pwr) |want, got| try std.testing.expectApproxEqAbs(want, got, 1e-3);
+
+    // MFCC + YIN F0 on clean 220 Hz sine wave at 16 kHz
+    var tone: [1024]f32 = undefined;
+    for (&tone, 0..) |*v, i| v.* = 0.5 * @sin(2.0 * math.pi * 220.0 * @as(f32, @floatFromInt(i)) / 16000.0);
+    const m = try mfcc(a, &tone, 16000, .{ .n_fft = 256, .hop_length = 64, .win_length = 256 }, 40, 13, 0.0, 8000.0, .slaney);
+    defer a.free(m.data);
+    try std.testing.expectEqual(@as(usize, 13), m.n_mfcc);
+    try std.testing.expect(m.n_frames > 0);
+    for (m.data) |v| try std.testing.expect(math.isFinite(v));
+
+    const f0 = (try estimatePitchYin(a, &tone, 16000, 60.0, 600.0, 0.15)).?;
+    try std.testing.expectApproxEqAbs(@as(f32, 220.0), f0, 1.0);
+
+    // RMS, ZCR, peakNormalize, trimSilence
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5 / @sqrt(2.0)), rmsEnergy(&tone), 0.02);
+    try std.testing.expect(zeroCrossingRate(&tone) > 0.02 and zeroCrossingRate(&tone) < 0.04);
+
+    var padded: [64]f32 = @splat(0.0);
+    for (16..48) |i| padded[i] = 0.4;
+    const trimmed = trimSilence(&padded, -20.0, 8);
+    try std.testing.expectEqual(@as(usize, 32), trimmed.len);
+
+    const orig_peak = peakNormalizeInplace(&padded, 0.8);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.4), orig_peak, 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.8), padded[20], 1e-5);
 }
