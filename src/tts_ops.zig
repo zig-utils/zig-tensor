@@ -113,8 +113,101 @@ pub fn adaLayerNorm(
         }
         const inv_std: f32 = @floatCast(1.0 / @sqrt(var_sum * inv_c + @as(f64, eps)));
         const mean_f: f32 = @floatCast(mean);
-        for (0..channels) |c| {
+        const mean_v: Vec = @splat(mean_f);
+        const inv_v: Vec = @splat(inv_std);
+        const one_v: Vec = @splat(1.0);
+        var c: usize = 0;
+        while (c + VecLen <= channels) : (c += VecLen) {
+            const xv: Vec = row[c..][0..VecLen].*;
+            const gv: Vec = gamma[c..][0..VecLen].*;
+            const bv: Vec = beta[c..][0..VecLen].*;
+            row[c..][0..VecLen].* = @mulAdd(Vec, (one_v + gv), (xv - mean_v) * inv_v, bv);
+        }
+        while (c < channels) : (c += 1) {
             row[c] = (1.0 + gamma[c]) * ((row[c] - mean_f) * inv_std) + beta[c];
+        }
+    }
+}
+
+/// SIMD RMSNorm in-place over `[seq_len, channels]` (`y[t, c] = w[c] * x[t, c] / sqrt(mean(x^2) + eps)`).
+pub fn rmsNormInplace(
+    x: []f32,
+    seq_len: usize,
+    channels: usize,
+    weight: ?[]const f32,
+    eps: f32,
+) void {
+    if (channels == 0) return;
+    const inv_c: f64 = 1.0 / @as(f64, @floatFromInt(channels));
+    for (0..seq_len) |t| {
+        const row = x[t * channels .. (t + 1) * channels];
+        var sq: f64 = 0.0;
+        for (row) |v| sq += @as(f64, v) * @as(f64, v);
+        const inv_rms: f32 = @floatCast(1.0 / @sqrt(sq * inv_c + @as(f64, eps)));
+        const inv_v: Vec = @splat(inv_rms);
+        var c: usize = 0;
+        if (weight) |w| {
+            while (c + VecLen <= channels) : (c += VecLen) {
+                const xv: Vec = row[c..][0..VecLen].*;
+                const wv: Vec = w[c..][0..VecLen].*;
+                row[c..][0..VecLen].* = xv * inv_v * wv;
+            }
+            while (c < channels) : (c += 1) row[c] *= inv_rms * w[c];
+        } else {
+            while (c + VecLen <= channels) : (c += VecLen) {
+                const xv: Vec = row[c..][0..VecLen].*;
+                row[c..][0..VecLen].* = xv * inv_v;
+            }
+            while (c < channels) : (c += 1) row[c] *= inv_rms;
+        }
+    }
+}
+
+/// SIMD GroupNorm1d in-place on channels-first `[channels, time]` (HiFi-GAN / diffusion / speech models).
+pub fn groupNorm1d(
+    x: []f32,
+    channels: usize,
+    time: usize,
+    num_groups: usize,
+    weight: ?[]const f32,
+    bias: ?[]const f32,
+    eps: f32,
+) !void {
+    if (time == 0 or num_groups == 0 or channels == 0 or channels % num_groups != 0) return error.InvalidArgument;
+    const c_per_g = channels / num_groups;
+    const group_n = c_per_g * time;
+    const inv_n: f64 = 1.0 / @as(f64, @floatFromInt(group_n));
+
+    for (0..num_groups) |g| {
+        const c0 = g * c_per_g;
+        const slice = x[c0 * time .. (c0 + c_per_g) * time];
+        var sum: f64 = 0.0;
+        for (slice) |v| sum += v;
+        const mean = sum * inv_n;
+        var var_sum: f64 = 0.0;
+        for (slice) |v| {
+            const d = @as(f64, v) - mean;
+            var_sum += d * d;
+        }
+        const inv_std: f32 = @floatCast(1.0 / @sqrt(var_sum * inv_n + @as(f64, eps)));
+        const mean_f: f32 = @floatCast(mean);
+        const mean_v: Vec = @splat(mean_f);
+
+        for (0..c_per_g) |dc| {
+            const ch = c0 + dc;
+            const row = x[ch * time .. (ch + 1) * time];
+            const w: f32 = if (weight) |ww| ww[ch] else 1.0;
+            const b: f32 = if (bias) |bb| bb[ch] else 0.0;
+            const scale_v: Vec = @splat(inv_std * w);
+            const bias_v: Vec = @splat(b);
+            var i: usize = 0;
+            while (i + VecLen <= time) : (i += VecLen) {
+                const xv: Vec = row[i..][0..VecLen].*;
+                row[i..][0..VecLen].* = @mulAdd(Vec, xv - mean_v, scale_v, bias_v);
+            }
+            while (i < time) : (i += 1) {
+                row[i] = ((row[i] - mean_f) * inv_std) * w + b;
+            }
         }
     }
 }
@@ -309,4 +402,21 @@ test "lengthRegulate expands durations" {
     try std.testing.expectEqual(@as(usize, 6), tf);
     try std.testing.expectEqualSlices(f32, &[_]f32{ 1, 1, 2, 3, 3, 3 }, out[0..6]);
     try std.testing.expectEqualSlices(f32, &[_]f32{ 10, 10, 20, 30, 30, 30 }, out[6..12]);
+}
+
+test "rmsNormInplace and groupNorm1d normalize accurately" {
+    var r = [_]f32{ 3.0, 4.0, 0.0, 0.0 }; // [1, 4], rms = sqrt(25/4) = 2.5
+    const w = [_]f32{ 1.0, 1.0, 1.0, 1.0 };
+    rmsNormInplace(&r, 1, 4, &w, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.2), r[0], 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.6), r[1], 1e-4);
+
+    var g = [_]f32{ 1, 2, 3, 4, 5, 6, 7, 8 }; // [4, 2] with 2 groups -> group 0 = {1,2,3,4}, group 1 = {5,6,7,8}
+    const gw = [_]f32{ 1, 1, 1, 1 };
+    const gb = [_]f32{ 0, 0, 2, 2 };
+    try groupNorm1d(&g, 4, 2, 2, &gw, &gb, 1e-5);
+    const mean0 = (g[0] + g[1] + g[2] + g[3]) / 4.0;
+    const mean1 = (g[4] + g[5] + g[6] + g[7]) / 4.0;
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), mean0, 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 2.0), mean1, 1e-4);
 }

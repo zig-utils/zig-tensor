@@ -512,6 +512,57 @@ pub fn resampleSinc(
     return out;
 }
 
+/// First-order speech pre-emphasis filter in-place: `y[n] = x[n] - coeff * x[n - 1]` (typically `coeff = 0.97`).
+pub fn preEmphasisInplace(x: []f32, coeff: f32) void {
+    if (x.len <= 1) return;
+    var i: usize = x.len - 1;
+    while (i >= 1) : (i -= 1) {
+        x[i] = x[i] - coeff * x[i - 1];
+    }
+}
+
+/// Exact inverse first-order de-emphasis filter in-place: `y[n] = x[n] + coeff * y[n - 1]`.
+pub fn deEmphasisInplace(x: []f32, coeff: f32) void {
+    if (x.len <= 1) return;
+    for (1..x.len) |i| {
+        x[i] = x[i] + coeff * x[i - 1];
+    }
+}
+
+/// Spectral flatness (Wiener entropy: geometric mean / arithmetic mean of a magnitude spectrum).
+/// Values near `0.0` indicate tonal/voiced speech; values near `1.0` indicate white/unvoiced noise.
+pub fn spectralFlatness(mag: []const f32) f32 {
+    if (mag.len == 0) return 0.0;
+    var log_sum: f64 = 0.0;
+    var lin_sum: f64 = 0.0;
+    for (mag) |m| {
+        const v = @max(@as(f64, @abs(m)), 1e-12);
+        log_sum += @log(v);
+        lin_sum += v;
+    }
+    const n: f64 = @floatFromInt(mag.len);
+    const arith = lin_sum / n;
+    if (arith <= 1e-12) return 0.0;
+    const geom = @exp(log_sum / n);
+    return @floatCast(math.clamp(geom / arith, 0.0, 1.0));
+}
+
+test "preEmphasis and deEmphasis invert exactly and spectralFlatness separates tone vs noise" {
+    var x = [_]f32{ 0.1, -0.4, 0.8, 0.25, -0.6, 0.5, -0.1, 0.3 };
+    const orig = x;
+    preEmphasisInplace(&x, 0.97);
+    deEmphasisInplace(&x, 0.97);
+    for (0..x.len) |i| {
+        try std.testing.expectApproxEqAbs(orig[i], x[i], 1e-5);
+    }
+
+    var tone: [64]f32 = @splat(1e-4);
+    tone[8] = 1.0;
+    var flat: [64]f32 = @splat(0.5);
+    try std.testing.expect(spectralFlatness(&tone) < 0.05);
+    try std.testing.expect(spectralFlatness(&flat) > 0.99);
+}
+
 test "STFT -> iSTFT exact round-trip for n_fft=20 (Kokoro) and n_fft=256" {
     const a = std.testing.allocator;
     var pcm: [512]f32 = undefined;
