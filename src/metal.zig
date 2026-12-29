@@ -292,6 +292,29 @@ const msl_source: [:0]const u8 =
     \\    }
     \\}
     \\
+    \\kernel void gemv_f32(
+    \\    device const float* X [[buffer(0)]],
+    \\    device const float* W [[buffer(1)]],
+    \\    device const float* B [[buffer(2)]],
+    \\    device float* Y [[buffer(3)]],
+    \\    constant MatmulParams& p [[buffer(4)]],
+    \\    uint tgid [[threadgroup_position_in_grid]],
+    \\    uint lane [[thread_index_in_simdgroup]])
+    \\{
+    \\    uint col = tgid;
+    \\    if (col >= p.N) return;
+    \\    device const float* wrow = W + col * p.K;
+    \\    float4 acc4 = float4(0.0f);
+    \\    for (uint k = lane * 4; k + 4 <= p.K; k += 128) {
+    \\        acc4 = fma(*(device const float4*)(X + k), *(device const float4*)(wrow + k), acc4);
+    \\    }
+    \\    float total = simd_sum(acc4.x + acc4.y + acc4.z + acc4.w);
+    \\    if (lane == 0) {
+    \\        if (p.has_bias != 0) total += B[col];
+    \\        Y[col] = total;
+    \\    }
+    \\}
+    \\
     \\kernel void gemv_f16(
     \\    device const float* X [[buffer(0)]],
     \\    device const half* W [[buffer(1)]],
@@ -722,11 +745,12 @@ const msl_source: [:0]const u8 =
     \\    uint t = gid.x;
     \\    uint c = gid.y;
     \\    if (c >= p.channels || t >= p.frames) return;
-    \\    float a = max(abs(A[c]), 1e-4f);
+    \\    float a = A[c];
+    \\    float inv_a = 1.0f / max(abs(a), 1e-9f);
     \\    uint idx = c * p.frames + t;
     \\    float v = X[idx];
     \\    float s = sin(a * v);
-    \\    X[idx] = v + (s * s) / a;
+    \\    X[idx] = fma(s * s, inv_a, v);
     \\}
     \\
     \\struct LeakyParams { uint n; float slope; };
@@ -814,6 +838,7 @@ const Impl = if (enabled) struct {
     var device: id = null;
     var queue: id = null;
     var pso_f32: id = null;
+    var pso_gemv_f32: id = null;
     var pso_f16: id = null;
     var pso_gemv_f16: id = null;
     var pso_bf16: id = null;
@@ -914,6 +939,7 @@ const Impl = if (enabled) struct {
         defer send1Void(lib, sel_registerName("release"));
 
         pso_f32 = buildPso(lib, "matmul_f32");
+        pso_gemv_f32 = buildPso(lib, "gemv_f32");
         pso_f16 = buildPso(lib, "matmul_f16");
         pso_gemv_f16 = buildPso(lib, "gemv_f16");
         pso_bf16 = buildPso(lib, "matmul_bf16");
@@ -937,7 +963,7 @@ const Impl = if (enabled) struct {
         pso_leaky_relu = buildPso(lib, "leaky_relu_f32");
         var zero_f: [1]f32 = .{0.0};
         dummy_bias_buf = sendNewBufBytes(device, sel_registerName("newBufferWithBytes:length:options:"), &zero_f, 4, 0);
-        ready = (pso_f32 != null and pso_f16 != null and pso_gemv_f16 != null and pso_bf16 != null and pso_gemv_bf16 != null and pso_q8 != null and pso_gemv_q8 != null and pso_q4 != null and pso_gemv_q4 != null and pso_q4_1 != null and pso_gemv_q4_1 != null and pso_q5_0 != null and pso_gemv_q5_0 != null and pso_q5_1 != null and pso_gemv_q5_1 != null and pso_q4_k != null and pso_gemv_q4_k != null and pso_q6_k != null and pso_gemv_q6_k != null and pso_adain1d != null and pso_snake != null and pso_leaky_relu != null and dummy_bias_buf != null);
+        ready = (pso_f32 != null and pso_gemv_f32 != null and pso_f16 != null and pso_gemv_f16 != null and pso_bf16 != null and pso_gemv_bf16 != null and pso_q8 != null and pso_gemv_q8 != null and pso_q4 != null and pso_gemv_q4 != null and pso_q4_1 != null and pso_gemv_q4_1 != null and pso_q5_0 != null and pso_gemv_q5_0 != null and pso_q5_1 != null and pso_gemv_q5_1 != null and pso_q4_k != null and pso_gemv_q4_k != null and pso_q6_k != null and pso_gemv_q6_k != null and pso_adain1d != null and pso_snake != null and pso_leaky_relu != null and dummy_bias_buf != null);
         return ready;
     }
 
@@ -948,8 +974,9 @@ const Impl = if (enabled) struct {
         const n = p.n;
         const qtype = p.qtype;
         const bias = p.bias;
-        const use_gemv = (m == 1 and n >= 16_384 and k >= 768 and (qtype == .q8_0 or qtype == .q5_1 or qtype == .q5_0 or qtype == .q4_0 or qtype == .q4_1 or ((qtype == .q4_k or qtype == .q6_k) and k % 256 == 0) or ((qtype == .f16 or qtype == .bf16) and k % 4 == 0)));
+        const use_gemv = (m == 1 and n >= 16_384 and k >= 768 and (qtype == .q8_0 or qtype == .q5_1 or qtype == .q5_0 or qtype == .q4_0 or qtype == .q4_1 or ((qtype == .q4_k or qtype == .q6_k) and k % 256 == 0) or ((qtype == .f32 or qtype == .f16 or qtype == .bf16) and k % 4 == 0)));
         const pso: id = if (use_gemv) switch (qtype) {
+            .f32 => pso_gemv_f32,
             .q8_0 => pso_gemv_q8,
             .q5_1 => pso_gemv_q5_1,
             .q5_0 => pso_gemv_q5_0,
@@ -1245,7 +1272,7 @@ pub fn eligible(qtype: quant.QuantType, m: usize, n: usize, k: usize) bool {
     // Dispatch huge large-model M=1 Q8_0 vocab heads via SIMDgroup-cooperative GEMV, and large
     // encoder/prefill GEMMs via 2D Metal shaders; keep tiny M=1 hidden layers on zero-latency CPU!
     if (m == 1) {
-        if (!(n >= 16_384 and k >= 768 and (qtype == .q8_0 or qtype == .q5_1 or qtype == .q5_0 or qtype == .q4_0 or qtype == .q4_1 or ((qtype == .q4_k or qtype == .q6_k) and k % 256 == 0) or ((qtype == .f16 or qtype == .bf16) and k % 4 == 0)))) return false;
+        if (!(n >= 16_384 and k >= 768 and (qtype == .q8_0 or qtype == .q5_1 or qtype == .q5_0 or qtype == .q4_0 or qtype == .q4_1 or ((qtype == .q4_k or qtype == .q6_k) and k % 256 == 0) or ((qtype == .f32 or qtype == .f16 or qtype == .bf16) and k % 4 == 0)))) return false;
     } else if (m < 8 or m * n * k < 524_288) {
         return false;
     }
