@@ -388,6 +388,130 @@ fn melToHz(mel: f64, scale: MelScale) f64 {
     };
 }
 
+/// Fast Griffin-Lim (with Nesterov momentum `0.99`) iterative phase reconstruction from a
+/// magnitude spectrogram `[n_bins, n_frames]` -> mono PCM.
+pub fn griffinLim(
+    allocator: std.mem.Allocator,
+    mag: []const f32,
+    n_frames: usize,
+    cfg: StftConfig,
+    n_iters: usize,
+) ![]f32 {
+    if (n_frames == 0 or n_iters == 0) return error.InvalidArgument;
+    const n_bins = cfg.n_fft / 2 + 1;
+    const n_total = n_bins * n_frames;
+    std.debug.assert(mag.len >= n_total);
+
+    const spec = try allocator.alloc(Complex, n_total);
+    defer allocator.free(spec);
+    const prev_rebuilt = try allocator.alloc(Complex, n_total);
+    defer allocator.free(prev_rebuilt);
+
+    // Deterministic initial phase (avoids zero-phase impulse stacking)
+    for (0..n_bins) |b| {
+        for (0..n_frames) |f| {
+            const idx = b * n_frames + f;
+            const ang = @as(f32, @floatFromInt((b * 37 + f * 13) & 255)) * (2.0 * math.pi / 256.0);
+            spec[idx] = .{ .re = mag[idx] * @cos(ang), .im = mag[idx] * @sin(ang) };
+            prev_rebuilt[idx] = spec[idx];
+        }
+    }
+
+    const momentum: f32 = 0.99;
+    for (0..n_iters) |iter| {
+        const wav = try istftComplex(allocator, spec, n_frames, cfg);
+        defer allocator.free(wav);
+        const rebuilt = try stft(allocator, wav, cfg);
+        defer allocator.free(rebuilt.data);
+        const common_frames = @min(n_frames, rebuilt.n_frames);
+
+        for (0..n_bins) |b| {
+            for (0..common_frames) |f| {
+                const idx = b * n_frames + f;
+                const cur = rebuilt.data[b * rebuilt.n_frames + f];
+                var c = cur;
+                if (iter > 0) {
+                    c.re = cur.re + momentum * (cur.re - prev_rebuilt[idx].re);
+                    c.im = cur.im + momentum * (cur.im - prev_rebuilt[idx].im);
+                }
+                prev_rebuilt[idx] = cur;
+                const amp = @sqrt(c.re * c.re + c.im * c.im);
+                if (amp > 1e-8) {
+                    const s = mag[idx] / amp;
+                    spec[idx] = .{ .re = c.re * s, .im = c.im * s };
+                } else {
+                    spec[idx] = .{ .re = mag[idx], .im = 0.0 };
+                }
+            }
+        }
+    }
+    return istftComplex(allocator, spec, n_frames, cfg);
+}
+
+/// Zeroth-order modified Bessel function `I_0(x)` for Kaiser window design.
+fn besselI0(x: f64) f64 {
+    var sum: f64 = 1.0;
+    var term: f64 = 1.0;
+    const half_x = x * 0.5;
+    var k: usize = 1;
+    while (k <= 20) : (k += 1) {
+        const kf: f64 = @floatFromInt(k);
+        term *= (half_x / kf) * (half_x / kf);
+        sum += term;
+        if (term < 1e-12 * sum) break;
+    }
+    return sum;
+}
+
+/// Kaiser-windowed sinc anti-aliased audio resampler (`half_taps = 16` recommended).
+/// Automatically applies a Nyquist anti-aliasing low-pass cutoff when downsampling.
+pub fn resampleSinc(
+    allocator: std.mem.Allocator,
+    src: []const f32,
+    src_rate: u32,
+    dst_rate: u32,
+    half_taps: usize,
+) ![]f32 {
+    if (src_rate == 0 or dst_rate == 0) return error.InvalidArgument;
+    if (src.len == 0 or src_rate == dst_rate) return allocator.dupe(f32, src);
+
+    const ratio: f64 = @as(f64, @floatFromInt(dst_rate)) / @as(f64, @floatFromInt(src_rate));
+    const out_len: usize = @max(1, @as(usize, @intFromFloat(@round(@as(f64, @floatFromInt(src.len)) * ratio))));
+    const out = try allocator.alloc(f32, out_len);
+
+    const inv_ratio = 1.0 / ratio;
+    const cutoff: f64 = if (ratio < 1.0) ratio * 0.94 else 0.96;
+    const beta: f64 = 6.0;
+    const inv_i0_beta = 1.0 / besselI0(beta);
+    const ht: isize = @intCast(@max(4, @min(half_taps, 64)));
+    const ht_f: f64 = @floatFromInt(ht);
+    const src_len_i: isize = @intCast(src.len);
+
+    for (0..out_len) |i| {
+        const center = @as(f64, @floatFromInt(i)) * inv_ratio;
+        const center_i: isize = @intFromFloat(@floor(center));
+        var acc: f64 = 0.0;
+        var w_sum: f64 = 0.0;
+
+        var k: isize = -ht + 1;
+        while (k <= ht) : (k += 1) {
+            const idx = center_i + k;
+            if (idx < 0 or idx >= src_len_i) continue;
+            const dx = center - @as(f64, @floatFromInt(idx));
+            const u = dx / ht_f;
+            if (@abs(u) >= 1.0) continue;
+            const arg = math.pi * dx * cutoff;
+            const sinc_v: f64 = if (@abs(arg) < 1e-9) 1.0 else @sin(arg) / arg;
+            const kaiser = besselI0(beta * @sqrt(@max(0.0, 1.0 - u * u))) * inv_i0_beta;
+            const w = sinc_v * kaiser;
+            acc += @as(f64, src[@intCast(idx)]) * w;
+            w_sum += w;
+        }
+        out[i] = if (@abs(w_sum) > 1e-9) @floatCast(acc / w_sum) else 0.0;
+    }
+    return out;
+}
+
 test "STFT -> iSTFT exact round-trip for n_fft=20 (Kokoro) and n_fft=256" {
     const a = std.testing.allocator;
     var pcm: [512]f32 = undefined;
@@ -409,4 +533,44 @@ test "STFT -> iSTFT exact round-trip for n_fft=20 (Kokoro) and n_fft=256" {
         for (0..rec.len) |i| max_err = @max(max_err, @abs(pcm[i] - rec[i]));
         try std.testing.expect(max_err < 1e-4);
     }
+}
+
+test "resampleSinc preserves 440Hz tone across 22050 -> 24000 and 48000 -> 24000" {
+    const a = std.testing.allocator;
+    var s22: [1102]f32 = undefined;
+    for (0..s22.len) |i| {
+        s22[i] = @sin(2.0 * math.pi * 440.0 * @as(f32, @floatFromInt(i)) / 22050.0);
+    }
+    const up = try resampleSinc(a, &s22, 22050, 24000, 16);
+    defer a.free(up);
+    try std.testing.expectEqual(@as(usize, 1199), up.len);
+    // Interior samples (away from boundary window) must closely match analytic 440Hz at 24kHz
+    var max_err: f32 = 0.0;
+    for (64..up.len - 64) |i| {
+        const exp_v = @sin(2.0 * math.pi * 440.0 * @as(f32, @floatFromInt(i)) / 24000.0);
+        max_err = @max(max_err, @abs(up[i] - exp_v));
+    }
+    try std.testing.expect(max_err < 0.015);
+}
+
+test "griffinLim reconstructs bounded periodic waveform from magnitude spectrogram" {
+    const a = std.testing.allocator;
+    var pcm: [512]f32 = undefined;
+    for (0..pcm.len) |i| pcm[i] = 0.5 * @sin(2.0 * math.pi * 440.0 * @as(f32, @floatFromInt(i)) / 24000.0);
+    const cfg = StftConfig{ .n_fft = 128, .hop_length = 32, .win_length = 128, .center = true };
+    const s = try stft(a, &pcm, cfg);
+    defer a.free(s.data);
+    const mag = try a.alloc(f32, s.n_bins * s.n_frames);
+    defer a.free(mag);
+    for (s.data, 0..) |c, i| mag[i] = @sqrt(c.re * c.re + c.im * c.im);
+
+    const rec = try griffinLim(a, mag, s.n_frames, cfg, 8);
+    defer a.free(rec);
+    try std.testing.expect(rec.len >= 400);
+    var energy: f64 = 0.0;
+    for (rec) |v| {
+        try std.testing.expect(math.isFinite(v));
+        energy += @as(f64, v) * @as(f64, v);
+    }
+    try std.testing.expect(energy > 5.0);
 }

@@ -158,7 +158,90 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
-    try out.print("usage: zig-tensor [info | inspect <model> | quantize <in.safetensors> <out.gguf> --type q8_0|q4_0|f16|bf16|f32]\n", .{});
+    if (std.mem.eql(u8, cmd, "validate") and args.len >= 3) {
+        const path = args[2];
+        const file = try std.Io.Dir.cwd().openFile(io, path, .{});
+        defer file.close(io);
+        const stat = try file.stat(io);
+        if (stat.size > 2 * 1024 * 1024 * 1024) return error.FileTooLarge;
+        const bytes = try arena.alloc(u8, @intCast(stat.size));
+        const n = try file.readPositionalAll(io, bytes, 0);
+        const fmt = tensor.formats.ggml.detectFormat(bytes[0..n]);
+
+        var checked: usize = 0;
+        var bad_tensors: usize = 0;
+        var total_params: u64 = 0;
+        var global_min: f32 = std.math.inf(f32);
+        var global_max: f32 = -std.math.inf(f32);
+
+        switch (fmt) {
+            .safetensors => {
+                var parsed = try tensor.formats.safetensors.parseHeader(arena, bytes[0..n]);
+                defer parsed.deinit(arena);
+                var it = parsed.entries.iterator();
+                while (it.next()) |kv| {
+                    const vals = try parsed.readF32Alloc(arena, kv.key_ptr.*);
+                    var has_bad = false;
+                    for (vals) |v| {
+                        if (!std.math.isFinite(v)) {
+                            has_bad = true;
+                        } else {
+                            if (v < global_min) global_min = v;
+                            if (v > global_max) global_max = v;
+                        }
+                    }
+                    if (has_bad) {
+                        bad_tensors += 1;
+                        try out.print("INVALID (NaN/Inf): {s}\n", .{kv.key_ptr.*});
+                    }
+                    total_params += vals.len;
+                    checked += 1;
+                }
+            },
+            .gguf => {
+                var parsed = try tensor.formats.gguf.parse(arena, bytes[0..n]);
+                defer parsed.deinit();
+                var it = parsed.tensors.iterator();
+                while (it.next()) |kv| {
+                    const vals = try parsed.readF32Alloc(arena, kv.key_ptr.*);
+                    var has_bad = false;
+                    for (vals) |v| {
+                        if (!std.math.isFinite(v)) {
+                            has_bad = true;
+                        } else {
+                            if (v < global_min) global_min = v;
+                            if (v > global_max) global_max = v;
+                        }
+                    }
+                    if (has_bad) {
+                        bad_tensors += 1;
+                        try out.print("INVALID (NaN/Inf): {s}\n", .{kv.key_ptr.*});
+                    }
+                    total_params += vals.len;
+                    checked += 1;
+                }
+            },
+            else => {
+                try out.print("unsupported or corrupt model header: {s}\n", .{path});
+                try out.flush();
+                return error.InvalidModel;
+            },
+        }
+        try out.print("validated {s} ({s}): {d} tensors, {d} params, range=[{d:.4}, {d:.4}], bad={d}\n", .{
+            path,
+            @tagName(fmt),
+            checked,
+            total_params,
+            global_min,
+            global_max,
+            bad_tensors,
+        });
+        try out.flush();
+        if (bad_tensors > 0) return error.InvalidModel;
+        return;
+    }
+
+    try out.print("usage: zig-tensor [info | inspect <model> | validate <model> | quantize <in.safetensors> <out.gguf> --type q8_0|q4_0|f16|bf16|f32]\n", .{});
     try out.flush();
 }
 

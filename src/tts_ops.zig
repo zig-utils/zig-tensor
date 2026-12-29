@@ -181,6 +181,13 @@ pub fn mishInplace(x: []f32) void {
     }
 }
 
+pub fn siluInplace(x: []f32) void {
+    for (x) |*v| {
+        const sig = 1.0 / (1.0 + @exp(-math.clamp(v.*, -80.0, 80.0)));
+        v.* = v.* * sig;
+    }
+}
+
 /// Monotonic duration expansion (channels-first `[dim, t_phon]` -> `[dim, t_frame]`).
 /// Returns total `t_frame`.
 pub fn lengthRegulate(
