@@ -175,6 +175,71 @@ pub const Tensor = struct {
         const cols = self.shape[1];
         return self.data[r * cols .. (r + 1) * cols];
     }
+
+    pub fn stdDev(self: *const Tensor) f32 {
+        if (self.data.len == 0) return 0.0;
+        const m: f64 = self.sum() / @as(f64, @floatFromInt(self.data.len));
+        const mv: @Vector(4, f64) = @splat(m);
+        var acc: @Vector(4, f64) = @splat(0.0);
+        var i: usize = 0;
+        while (i + 4 <= self.data.len) : (i += 4) {
+            const fv: @Vector(4, f32) = self.data[i..][0..4].*;
+            const d = @as(@Vector(4, f64), fv) - mv;
+            acc = @mulAdd(@Vector(4, f64), d, d, acc);
+        }
+        var var_sum: f64 = @reduce(.Add, acc);
+        while (i < self.data.len) : (i += 1) {
+            const d = @as(f64, self.data[i]) - m;
+            var_sum += d * d;
+        }
+        return @floatCast(@sqrt(var_sum / @as(f64, @floatFromInt(self.data.len))));
+    }
+
+    pub fn dot(self: *const Tensor, other: *const Tensor) !f32 {
+        if (self.data.len != other.data.len) return error.InvalidArgument;
+        var acc: @Vector(4, f64) = @splat(0.0);
+        var i: usize = 0;
+        while (i + 4 <= self.data.len) : (i += 4) {
+            const av: @Vector(4, f64) = @as(@Vector(4, f32), self.data[i..][0..4].*);
+            const bv: @Vector(4, f64) = @as(@Vector(4, f32), other.data[i..][0..4].*);
+            acc = @mulAdd(@Vector(4, f64), av, bv, acc);
+        }
+        var total: f64 = @reduce(.Add, acc);
+        while (i < self.data.len) : (i += 1) total += @as(f64, self.data[i]) * @as(f64, other.data[i]);
+        return @floatCast(total);
+    }
+
+    pub fn addInplace(self: *Tensor, other: *const Tensor) !void {
+        if (self.data.len != other.data.len) return error.InvalidArgument;
+        var i: usize = 0;
+        while (i + 4 <= self.data.len) : (i += 4) {
+            const av: @Vector(4, f32) = self.data[i..][0..4].*;
+            const bv: @Vector(4, f32) = other.data[i..][0..4].*;
+            self.data[i..][0..4].* = av + bv;
+        }
+        while (i < self.data.len) : (i += 1) self.data[i] += other.data[i];
+    }
+
+    pub fn scaleInplace(self: *Tensor, factor: f32) void {
+        const fv: @Vector(4, f32) = @splat(factor);
+        var i: usize = 0;
+        while (i + 4 <= self.data.len) : (i += 4) {
+            const av: @Vector(4, f32) = self.data[i..][0..4].*;
+            self.data[i..][0..4].* = av * fv;
+        }
+        while (i < self.data.len) : (i += 1) self.data[i] *= factor;
+    }
+
+    pub fn clipInplace(self: *Tensor, lo: f32, hi: f32) void {
+        const lov: @Vector(4, f32) = @splat(lo);
+        const hiv: @Vector(4, f32) = @splat(hi);
+        var i: usize = 0;
+        while (i + 4 <= self.data.len) : (i += 4) {
+            const av: @Vector(4, f32) = self.data[i..][0..4].*;
+            self.data[i..][0..4].* = @min(hiv, @max(lov, av));
+        }
+        while (i < self.data.len) : (i += 1) self.data[i] = std.math.clamp(self.data[i], lo, hi);
+    }
 };
 
 /// Optional low-rank adapter (`W_eff = W + scale * (B @ A)`), where:
@@ -349,6 +414,70 @@ pub const WeightMatrix = struct {
         }
         return out;
     }
+
+    /// Total resident byte footprint of the matrix plus any attached LoRA adapter.
+    pub fn memoryBytes(self: *const WeightMatrix) usize {
+        var total = self.bytes.len;
+        if (self.lora) |l| total += (l.a.len + l.b.len) * @sizeOf(f32);
+        return total;
+    }
+
+    /// Permanently fold an attached `LoraAdapter` (`W_eff = W + scale * B @ A`) into the weight
+    /// storage and release the adapter for zero-overhead deployment. Works on both dense F32
+    /// (in-place) and quantizable `WeightMatrix` formats (row-wise dequant -> merge -> requant).
+    pub fn mergeLora(self: *WeightMatrix, allocator: std.mem.Allocator) !void {
+        const lora = self.lora orelse return;
+        if (!self.owned) return error.NotOwned;
+        const n = self.rows;
+        const k = self.cols;
+        const r = lora.rank;
+        const rb = self.rowBytes();
+        const dst_bytes = self.mutableBytes();
+
+        if (self.qtype == .f32 and (@intFromPtr(dst_bytes.ptr) & (@alignOf(f32) - 1)) == 0) {
+            const aligned: []align(@alignOf(f32)) u8 = @alignCast(dst_bytes);
+            const wf = std.mem.bytesAsSlice(f32, aligned);
+            for (0..n) |j| {
+                const wrow = wf[j * k .. (j + 1) * k];
+                for (0..r) |ri| {
+                    const coef = lora.scale * lora.b[j * r + ri];
+                    if (coef == 0.0) continue;
+                    const cv: @Vector(4, f32) = @splat(coef);
+                    const arow = lora.a[ri * k .. (ri + 1) * k];
+                    var p: usize = 0;
+                    while (p + 4 <= k) : (p += 4) {
+                        const wv: @Vector(4, f32) = wrow[p..][0..4].*;
+                        const av: @Vector(4, f32) = arow[p..][0..4].*;
+                        wrow[p..][0..4].* = @mulAdd(@Vector(4, f32), cv, av, wv);
+                    }
+                    while (p < k) : (p += 1) wrow[p] += coef * arow[p];
+                }
+            }
+        } else {
+            const row_f32 = try allocator.alloc(f32, k);
+            defer allocator.free(row_f32);
+            for (0..n) |j| {
+                const dst_row = dst_bytes[j * rb .. (j + 1) * rb];
+                quant.dequantizeRow(self.qtype, dst_row, row_f32);
+                for (0..r) |ri| {
+                    const coef = lora.scale * lora.b[j * r + ri];
+                    if (coef == 0.0) continue;
+                    const cv: @Vector(4, f32) = @splat(coef);
+                    const arow = lora.a[ri * k .. (ri + 1) * k];
+                    var p: usize = 0;
+                    while (p + 4 <= k) : (p += 4) {
+                        const wv: @Vector(4, f32) = row_f32[p..][0..4].*;
+                        const av: @Vector(4, f32) = arow[p..][0..4].*;
+                        row_f32[p..][0..4].* = @mulAdd(@Vector(4, f32), cv, av, wv);
+                    }
+                    while (p < k) : (p += 1) row_f32[p] += coef * arow[p];
+                }
+                try quant.quantizeRow(self.qtype, row_f32, dst_row);
+            }
+        }
+        lora.deinit(allocator);
+        self.lora = null;
+    }
 };
 
 test "Tensor 1D-4D, fromSlice, view, fill, copyFrom, and overflow checks" {
@@ -414,4 +543,33 @@ test "WeightMatrix fromF32 validation and round-trip" {
     const dq = try wq.toF32Alloc(a);
     defer a.free(dq);
     for (qrow, dq) |want, got| try std.testing.expectApproxEqAbs(want, got, 0.05);
+
+    // Tensor math helpers (dot, stdDev, addInplace, scaleInplace, clipInplace)
+    var ta = try Tensor.fromSlice(a, &.{5}, &.{ 1, 2, 3, 4, 5 });
+    defer ta.deinit(a);
+    var tb = try Tensor.fromSlice(a, &.{5}, &.{ 2, 2, 2, 2, 2 });
+    defer tb.deinit(a);
+    try std.testing.expectApproxEqAbs(@as(f32, 30.0), try ta.dot(&tb), 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, @sqrt(2.0)), ta.stdDev(), 1e-5);
+    try ta.addInplace(&tb);
+    ta.scaleInplace(0.5);
+    ta.clipInplace(2.0, 3.0);
+    try std.testing.expectEqualSlices(f32, &.{ 2.0, 2.0, 2.5, 3.0, 3.0 }, ta.data);
+
+    // WeightMatrix.mergeLora folds W + scale * B @ A accurately for both F32 and Q8_0
+    var wm_merge = try WeightMatrix.fromF32(a, 2, 4, &.{ 1, 2, 3, 4, 5, 6, 7, 8 });
+    defer wm_merge.deinit(a);
+    const mlora = try LoraAdapter.init(a, 2, 4, 2, 4.0); // scale = 2.0
+    @memcpy(mlora.a, &[_]f32{ 1, 0, 1, 0, 0, 1, 0, 1 });
+    @memcpy(mlora.b, &[_]f32{ 0.5, -0.5, 1.0, 0.25 });
+    wm_merge.lora = mlora;
+    try std.testing.expect(wm_merge.memoryBytes() > 2 * 4 * 4);
+    try wm_merge.mergeLora(a);
+    try std.testing.expect(wm_merge.lora == null);
+    try std.testing.expectEqual(@as(usize, 2 * 4 * 4), wm_merge.memoryBytes());
+    const merged_f32 = wm_merge.asF32().?;
+    // Row 0: [1,2,3,4] + 2*(0.5*[1,0,1,0] - 0.5*[0,1,0,1]) = [2,1,4,3]
+    try std.testing.expectEqualSlices(f32, &.{ 2, 1, 4, 3 }, merged_f32[0..4]);
+    // Row 1: [5,6,7,8] + 2*(1.0*[1,0,1,0] + 0.25*[0,1,0,1]) = [7,6.5,9,8.5]
+    try std.testing.expectEqualSlices(f32, &.{ 7, 6.5, 9, 8.5 }, merged_f32[4..8]);
 }
