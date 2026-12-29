@@ -1,5 +1,5 @@
-//! Deterministic fuzzing for `zig-tensor` parsers (`safetensors`, `gguf`), quantizers,
-//! neural activations, and spectral DSP primitives.
+//! Deterministic fuzzing for `zig-tensor` parsers (`safetensors`, `gguf`, `npy`), quantizers,
+//! neural activations, KV-caches, autograd losses, sampling, and spectral DSP primitives.
 const std = @import("std");
 const tensor = @import("tensor");
 
@@ -17,7 +17,7 @@ pub fn main(init: std.process.Init) !void {
         const len = random.uintLessThan(usize, buf.len + 1);
         random.bytes(buf[0..len]);
 
-        // Bias half the iterations with valid magic prefixes to reach deeper parser paths.
+        // Bias iterations with valid magic prefixes to reach deeper parser paths.
         if (len >= 8 and (iter & 3) == 1) {
             @memcpy(buf[0..4], "GGUF");
             std.mem.writeInt(u32, buf[4..8], 3, .little);
@@ -25,6 +25,13 @@ pub fn main(init: std.process.Init) !void {
             const hlen = @min(len - 8, 64);
             std.mem.writeInt(u64, buf[0..8], hlen, .little);
             buf[8] = '{';
+        } else if (len >= 16 and (iter & 3) == 3) {
+            @memcpy(buf[0..6], "\x93NUMPY");
+            buf[6] = 1;
+            buf[7] = 0;
+            const hlen: u16 = @intCast(@min(len - 10, 64));
+            std.mem.writeInt(u16, buf[8..10], hlen, .little);
+            buf[10] = '{';
         }
 
         if (tensor.formats.gguf.parse(init.gpa, buf[0..len])) |parsed_val| {
@@ -59,9 +66,17 @@ pub fn main(init: std.process.Init) !void {
             }
         } else |_| {}
 
+        if (tensor.formats.npy.parse(buf[0..len])) |p| {
+            if (p.numel() <= 4096) {
+                if (p.readF32Alloc(init.gpa)) |vals| {
+                    init.gpa.free(vals);
+                } else |_| {}
+            }
+        } else |_| {}
+
         _ = tensor.formats.ggml.detectFormat(buf[0..len]);
 
-        // Quantizer & fused dot-product round-trip fuzzing (including 256-elem Q4_K/Q6_K!)
+        // Quantizer & fused dot-product round-trip fuzzing (including 256-elem Q4_K/Q5_K/Q6_K!)
         if ((iter & 15) == 0) {
             var src: [256]f32 = undefined;
             var x: [256]f32 = undefined;
@@ -77,7 +92,7 @@ pub fn main(init: std.process.Init) !void {
             }
             var x_q8: [8 * 34]u8 = undefined;
             tensor.quant.quantizeRowQ8_0(&x, &x_q8);
-            const qtypes = [_]tensor.QuantType{ .f32, .f16, .bf16, .q8_0, .q4_0, .q4_1, .q5_0, .q5_1, .q4_k, .q6_k };
+            const qtypes = [_]tensor.QuantType{ .f32, .f16, .bf16, .q8_0, .q4_0, .q4_1, .q5_0, .q5_1, .q4_k, .q5_k, .q6_k };
             const qt = qtypes[(iter >> 4) % qtypes.len];
             var qbuf: [1024]u8 = undefined;
             var dq: [256]f32 = undefined;
@@ -87,15 +102,17 @@ pub fn main(init: std.process.Init) !void {
             for (dq) |v| {
                 if (!std.math.isFinite(v)) return error.NonFiniteQuantOutput;
             }
+            const qm = tensor.quant.quantErrorMetrics(&src, &dq);
+            if (!std.math.isFinite(qm.rmse) or !std.math.isFinite(qm.max_abs)) return error.NonFiniteQuantMetrics;
             const d_f32 = tensor.quant.vecDot(qt, qbuf[0..rb], &x, null);
             if (!std.math.isFinite(d_f32)) return error.NonFiniteDotOutput;
-            if (qt == .q8_0 or qt == .q4_0 or qt == .q4_1 or qt == .q5_0 or qt == .q5_1 or qt == .q4_k or qt == .q6_k) {
+            if (qt == .q8_0 or qt == .q4_0 or qt == .q4_1 or qt == .q5_0 or qt == .q5_1 or qt == .q4_k or qt == .q5_k or qt == .q6_k) {
                 const d_q8 = tensor.quant.vecDot(qt, qbuf[0..rb], &x, &x_q8);
                 if (!std.math.isFinite(d_q8)) return error.NonFiniteDotOutput;
             }
         }
 
-        // Activations, sampling, conv2d pooling, & spectral DSP fuzzing
+        // Activations, sampling, autograd, KV-cache, & spectral DSP fuzzing
         if ((iter & 31) == 0) {
             const n = 1 + random.uintLessThan(usize, 64);
             var vals: [64]f32 = undefined;
@@ -105,14 +122,27 @@ pub fn main(init: std.process.Init) !void {
             for (s[0..n]) |v| if (!std.math.isFinite(v) or v < 0.0) return error.InvalidSoftmax;
             var g = vals;
             tensor.ops.geluInplace(g[0..n]);
+            tensor.ops.geluApproxInplace(g[0..n]);
             tensor.ops.siluInplace(g[0..n]);
             for (g[0..n]) |v| if (!std.math.isFinite(v)) return error.NonFiniteActivation;
+            const ent = tensor.sampling.softmaxEntropy(vals[0..n]);
+            if (!std.math.isFinite(ent) or ent < 0.0) return error.InvalidEntropy;
+            var targets: [64]f32 = undefined;
+            var bce_g: [64]f32 = undefined;
+            for (0..n) |i| targets[i] = if (vals[i] > 0.0) 1.0 else 0.0;
+            const bce = tensor.autograd.bceWithLogitsLossAndGrad(vals[0..n], targets[0..n], bce_g[0..n]);
+            if (!std.math.isFinite(bce) or bce < 0.0) return error.InvalidBce;
             const flat = tensor.spectral.spectralFlatness(vals[0..n]);
             if (!std.math.isFinite(flat) or flat < 0.0 or flat > 1.0) return error.InvalidFlatness;
+            const cent = tensor.spectral.spectralCentroid(vals[0..n], 16000, 128);
+            if (!std.math.isFinite(cent) or cent < 0.0) return error.InvalidCentroid;
             const rms = tensor.spectral.rmsEnergy(vals[0..n]);
             const zcr = tensor.spectral.zeroCrossingRate(vals[0..n]);
             if (!std.math.isFinite(rms) or !std.math.isFinite(zcr)) return error.InvalidDspMetric;
             _ = tensor.spectral.trimSilence(vals[0..n], -30.0, 8);
+            var faded = vals;
+            tensor.spectral.fadeInOutInplace(faded[0..n], @min(n, 4), @min(n, 4));
+            for (faded[0..n]) |v| if (!std.math.isFinite(v)) return error.NonFiniteFade;
             var samp = vals;
             const tok = try tensor.sampling.sampleToken(init.gpa, samp[0..n], .{
                 .temperature = 0.8,
@@ -120,6 +150,8 @@ pub fn main(init: std.process.Init) !void {
                 .top_p = 0.9,
                 .min_p = 0.05,
                 .repetition_penalty = 1.1,
+                .presence_penalty = 0.2,
+                .frequency_penalty = 0.1,
             }, &.{0}, random);
             if (tok >= n) return error.InvalidSampledToken;
             tensor.spectral.preEmphasisInplace(vals[0..n], 0.97);
