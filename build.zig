@@ -96,6 +96,7 @@ pub fn build(b: *std.Build) void {
         .{ .query = "x86_64-freebsd", .slug = "freebsd-x64" },
     };
     const rel_options = b.addOptions();
+    rel_options.addOption([]const u8, "package_name", lib_name);
     rel_options.addOption([]const u8, "version", zon.version);
     rel_options.addOption(bool, "use_accelerate", false);
     rel_options.addOption(bool, "use_metal", false);
@@ -138,6 +139,10 @@ pub fn build(b: *std.Build) void {
     const test_filters = b.option([]const []const u8, "test-filter", "Run only tests matching this filter") orelse &.{};
 
     const granular_files = [_]struct { step: []const u8, path: []const u8 }{
+        .{ .step = "test-tensor", .path = "src/Tensor.zig" },
+        .{ .step = "test-quant", .path = "src/quant.zig" },
+        .{ .step = "test-gemm", .path = "src/gemm.zig" },
+        .{ .step = "test-ops", .path = "src/ops.zig" },
         .{ .step = "test-spectral", .path = "src/spectral.zig" },
         .{ .step = "test-autograd", .path = "src/autograd.zig" },
         .{ .step = "test-tts-ops", .path = "src/tts_ops.zig" },
