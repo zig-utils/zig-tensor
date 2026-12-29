@@ -769,6 +769,135 @@ pub fn spectralFlatness(mag: []const f32) f32 {
     return @floatCast(math.clamp(geom / arith, 0.0, 1.0));
 }
 
+/// Spectral centroid (center of mass of a magnitude spectrum in Hz).
+pub fn spectralCentroid(mag: []const f32, sample_rate: u32, n_fft: usize) f32 {
+    if (mag.len == 0 or sample_rate == 0 or n_fft == 0) return 0.0;
+    const bin_hz = @as(f64, @floatFromInt(sample_rate)) / @as(f64, @floatFromInt(n_fft));
+    var num: f64 = 0.0;
+    var den: f64 = 0.0;
+    for (mag, 0..) |m, k| {
+        const am = @abs(@as(f64, m));
+        num += (@as(f64, @floatFromInt(k)) * bin_hz) * am;
+        den += am;
+    }
+    if (den <= 1e-12) return 0.0;
+    return @floatCast(num / den);
+}
+
+/// Second-order spectral bandwidth (spread around `centroid_hz` in Hz).
+pub fn spectralBandwidth(mag: []const f32, sample_rate: u32, n_fft: usize, centroid_hz: f32) f32 {
+    if (mag.len == 0 or sample_rate == 0 or n_fft == 0) return 0.0;
+    const bin_hz = @as(f64, @floatFromInt(sample_rate)) / @as(f64, @floatFromInt(n_fft));
+    const c: f64 = centroid_hz;
+    var num: f64 = 0.0;
+    var den: f64 = 0.0;
+    for (mag, 0..) |m, k| {
+        const am = @abs(@as(f64, m));
+        const df = @as(f64, @floatFromInt(k)) * bin_hz - c;
+        num += am * df * df;
+        den += am;
+    }
+    if (den <= 1e-12) return 0.0;
+    return @floatCast(@sqrt(num / den));
+}
+
+/// Spectral roll-off frequency (Hz) below which `roll_percent` (e.g. `0.85`) of total spectral
+/// magnitude lies (matches `librosa.feature.spectral_rolloff`).
+pub fn spectralRolloff(mag: []const f32, sample_rate: u32, n_fft: usize, roll_percent: f32) f32 {
+    if (mag.len == 0 or sample_rate == 0 or n_fft == 0) return 0.0;
+    const pct: f64 = math.clamp(@as(f64, roll_percent), 0.0, 1.0);
+    var total: f64 = 0.0;
+    for (mag) |m| total += @abs(@as(f64, m));
+    if (total <= 1e-12) return 0.0;
+    const target = total * pct;
+    const bin_hz = @as(f64, @floatFromInt(sample_rate)) / @as(f64, @floatFromInt(n_fft));
+    var cum: f64 = 0.0;
+    for (mag, 0..) |m, k| {
+        cum += @abs(@as(f64, m));
+        if (cum >= target) return @floatCast(@as(f64, @floatFromInt(k)) * bin_hz);
+    }
+    return @floatCast(@as(f64, @floatFromInt(mag.len - 1)) * bin_hz);
+}
+
+/// Temporal regression derivative (HTK / Kaldi / torchaudio delta) over `[dim, n_frames]` features.
+/// `half_width` (typically `2`) sets the regression window `[-half_width, +half_width]`.
+/// Call twice on MFCCs to compute delta and delta-delta features.
+pub fn deltaFeatures(
+    allocator: std.mem.Allocator,
+    feats: []const f32,
+    dim: usize,
+    n_frames: usize,
+    half_width: usize,
+) ![]f32 {
+    const total = std.math.mul(usize, dim, n_frames) catch return error.Overflow;
+    if (feats.len < total) return error.InvalidArgument;
+    const out = try allocator.alloc(f32, total);
+    if (total == 0) return out;
+    if (n_frames <= 1) {
+        @memset(out, 0.0);
+        return out;
+    }
+
+    const hw = @max(@as(usize, 1), half_width);
+    var denom_f: f64 = 0.0;
+    for (1..hw + 1) |t| {
+        const tf: f64 = @floatFromInt(t);
+        denom_f += 2.0 * tf * tf;
+    }
+    const inv_denom: f32 = @floatCast(1.0 / denom_f);
+    const max_f = n_frames - 1;
+
+    for (0..dim) |d| {
+        const src_row = feats[d * n_frames .. (d + 1) * n_frames];
+        const dst_row = out[d * n_frames .. (d + 1) * n_frames];
+        for (0..n_frames) |f| {
+            var acc: f32 = 0.0;
+            for (1..hw + 1) |t| {
+                const f_plus = @min(max_f, f + t);
+                const f_minus = if (f >= t) f - t else 0;
+                acc += @as(f32, @floatFromInt(t)) * (src_row[f_plus] - src_row[f_minus]);
+            }
+            dst_row[f] = acc * inv_denom;
+        }
+    }
+    return out;
+}
+
+/// Apply raised-cosine (half-Hann) fade-in and fade-out in-place to prevent TTS/audio clicks.
+pub fn fadeInOutInplace(pcm: []f32, fade_in_samples: usize, fade_out_samples: usize) void {
+    if (pcm.len == 0) return;
+    const n_in = @min(fade_in_samples, pcm.len);
+    if (n_in > 0) {
+        const inv_n = math.pi / @as(f64, @floatFromInt(n_in));
+        for (0..n_in) |i| {
+            const gain: f32 = @floatCast(0.5 * (1.0 - @cos(@as(f64, @floatFromInt(i)) * inv_n)));
+            pcm[i] *= gain;
+        }
+    }
+    const n_out = @min(fade_out_samples, pcm.len);
+    if (n_out > 0) {
+        const inv_n = math.pi / @as(f64, @floatFromInt(n_out));
+        const start = pcm.len - n_out;
+        for (0..n_out) |i| {
+            const gain: f32 = @floatCast(0.5 * (1.0 + @cos(@as(f64, @floatFromInt(i + 1)) * inv_n)));
+            pcm[start + i] *= gain;
+        }
+    }
+}
+
+/// Compute STFT magnitude spectrogram `[n_bins, n_frames]` directly from mono PCM.
+pub fn stftMagnitude(
+    allocator: std.mem.Allocator,
+    pcm: []const f32,
+    cfg: StftConfig,
+) !struct { data: []f32, n_bins: usize, n_frames: usize } {
+    const s = try stft(allocator, pcm, cfg);
+    defer allocator.free(s.data);
+    const mag = try allocator.alloc(f32, s.data.len);
+    for (s.data, mag) |c, *m| m.* = @sqrt(c.re * c.re + c.im * c.im);
+    return .{ .data = mag, .n_bins = s.n_bins, .n_frames = s.n_frames };
+}
+
 /// Orthonormal Type-II Discrete Cosine Transform (`out.len <= in.len`).
 pub fn dctType2(in: []const f32, out: []f32) void {
     const n = in.len;
@@ -1186,4 +1315,45 @@ test "MFCC, DCT-II Parseval energy, power/dB, RMS/ZCR, peakNormalize, trimSilenc
     const orig_peak = peakNormalizeInplace(&padded, 0.8);
     try std.testing.expectApproxEqAbs(@as(f32, 0.4), orig_peak, 1e-5);
     try std.testing.expectApproxEqAbs(@as(f32, 0.8), padded[20], 1e-5);
+}
+
+test "spectralCentroid/Bandwidth/Rolloff, deltaFeatures, fadeInOut, and stftMagnitude" {
+    const a = std.testing.allocator;
+
+    // Single impulse at bin 16 of n_fft=256 @ 16kHz -> exact bin frequency 1000 Hz
+    var spec: [129]f32 = @splat(0.0);
+    spec[16] = 1.0;
+    const c = spectralCentroid(&spec, 16000, 256);
+    try std.testing.expectApproxEqAbs(@as(f32, 1000.0), c, 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), spectralBandwidth(&spec, 16000, 256, c), 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 1000.0), spectralRolloff(&spec, 16000, 256, 0.85), 1e-4);
+
+    // Two symmetric peaks at bin 16 (1000 Hz) and bin 32 (2000 Hz) -> centroid=1500, bw=500, rolloff(0.85)=2000
+    spec[32] = 1.0;
+    const c2 = spectralCentroid(&spec, 16000, 256);
+    try std.testing.expectApproxEqAbs(@as(f32, 1500.0), c2, 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 500.0), spectralBandwidth(&spec, 16000, 256, c2), 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 2000.0), spectralRolloff(&spec, 16000, 256, 0.85), 1e-4);
+
+    // Linear ramp features -> interior delta equals exact slope (2.0)
+    const feats = [_]f32{ 0, 2, 4, 6, 8, 10, 12, 1, 1, 1, 1, 1, 1, 1 };
+    const d1 = try deltaFeatures(a, &feats, 2, 7, 2);
+    defer a.free(d1);
+    try std.testing.expectApproxEqAbs(@as(f32, 2.0), d1[3], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), d1[7 + 3], 1e-5);
+
+    // Cosine fade-in / fade-out smoothly ramps endpoints to 0 while preserving middle
+    var ones: [32]f32 = @splat(1.0);
+    fadeInOutInplace(&ones, 8, 8);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), ones[0], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), ones[16], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), ones[31], 1e-5);
+
+    // stftMagnitude convenience helper
+    var tone: [512]f32 = undefined;
+    for (&tone, 0..) |*v, i| v.* = @sin(2.0 * math.pi * 1000.0 * @as(f32, @floatFromInt(i)) / 16000.0);
+    const sm = try stftMagnitude(a, &tone, .{ .n_fft = 256, .hop_length = 64, .win_length = 256 });
+    defer a.free(sm.data);
+    try std.testing.expectEqual(@as(usize, 129), sm.n_bins);
+    try std.testing.expect(sm.n_frames > 0);
 }
