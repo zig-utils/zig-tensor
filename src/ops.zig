@@ -5,6 +5,7 @@ const std = @import("std");
 const math = std.math;
 const builtin = @import("builtin");
 const gemm = @import("gemm.zig");
+const quant = @import("quant.zig");
 const tensor_mod = @import("Tensor.zig");
 const thread_pool = @import("thread_pool.zig");
 
@@ -119,6 +120,82 @@ pub fn addInplace(dst: []f32, src: []const f32) void {
         dst[i..][0..VecLen].* = a + b;
     }
     while (i < dst.len) : (i += 1) dst[i] += src[i];
+}
+
+/// SIMD elementwise subtraction: `dst[i] -= src[i]`.
+pub fn subInplace(dst: []f32, src: []const f32) void {
+    var i: usize = 0;
+    while (i + VecLen <= dst.len) : (i += VecLen) {
+        const a: Vec = dst[i..][0..VecLen].*;
+        const b: Vec = src[i..][0..VecLen].*;
+        dst[i..][0..VecLen].* = a - b;
+    }
+    while (i < dst.len) : (i += 1) dst[i] -= src[i];
+}
+
+/// SIMD Hadamard product: `dst[i] *= src[i]`.
+pub fn mulInplace(dst: []f32, src: []const f32) void {
+    var i: usize = 0;
+    while (i + VecLen <= dst.len) : (i += VecLen) {
+        const a: Vec = dst[i..][0..VecLen].*;
+        const b: Vec = src[i..][0..VecLen].*;
+        dst[i..][0..VecLen].* = a * b;
+    }
+    while (i < dst.len) : (i += 1) dst[i] *= src[i];
+}
+
+/// SIMD scalar scaling: `dst[i] *= scale`.
+pub fn scaleInplace(dst: []f32, scale: f32) void {
+    simdScale(dst, scale);
+}
+
+/// SIMD fused multiply-add: `dst[i] += alpha * src[i]`.
+pub fn axpyInplace(dst: []f32, alpha: f32, src: []const f32) void {
+    simdAxpy(dst, alpha, src);
+}
+
+/// SIMD clamp in-place: `x[i] = clamp(x[i], lo, hi)`.
+pub fn clampInplace(x: []f32, lo: f32, hi: f32) void {
+    const lov: Vec = @splat(lo);
+    const hiv: Vec = @splat(hi);
+    var i: usize = 0;
+    while (i + VecLen <= x.len) : (i += VecLen) {
+        const xv: Vec = x[i..][0..VecLen].*;
+        x[i..][0..VecLen].* = @min(hiv, @max(lov, xv));
+    }
+    while (i < x.len) : (i += 1) x[i] = math.clamp(x[i], lo, hi);
+}
+
+/// Cache-blocked 2D matrix transpose: `src[rows, cols]` -> `dst[cols, rows]`.
+pub fn transpose2D(src: []const f32, dst: []f32, rows: usize, cols: usize) void {
+    std.debug.assert(src.len >= rows * cols and dst.len >= rows * cols);
+    const B: usize = 16;
+    var r0: usize = 0;
+    while (r0 < rows) : (r0 += B) {
+        const r_end = @min(rows, r0 + B);
+        var c0: usize = 0;
+        while (c0 < cols) : (c0 += B) {
+            const c_end = @min(cols, c0 + B);
+            for (r0..r_end) |r| {
+                const srow = src[r * cols ..];
+                for (c0..c_end) |c| {
+                    dst[c * rows + r] = srow[c];
+                }
+            }
+        }
+    }
+}
+
+/// Gather rows from any dense or quantized `WeightMatrix` embedding table (`[vocab, dim]`)
+/// into `out[token_ids.len, dim]` (dequantizing quantized embeddings on the fly).
+pub fn embeddingLookup(table: *const WeightMatrix, token_ids: []const u32, out: []f32) !void {
+    const dim = table.cols;
+    if (out.len < token_ids.len * dim) return error.InvalidArgument;
+    for (token_ids, 0..) |id, t| {
+        if (id >= table.rows) return error.IndexOutOfBounds;
+        const dst = out[t * dim .. (t + 1) * dim];
+        quant.dequantizeRow(table.qtype, table.rowSlice(id), dst);
+    }
 }
 
 /// Abramowitz & Stegun 7.1.26 erf approximation (max error < 1.5e-7).
@@ -1280,6 +1357,154 @@ pub fn flashAttentionMT(
     }
 }
 
+/// Grouped-Query / Multi-Query & Sliding-Window Flash-Style Attention (Llama / Qwen / Mistral / Gemma).
+/// - `q`: `[q_len, n_q_heads * head_dim]`
+/// - `k`, `v`: `[k_len, n_kv_heads * head_dim]` where `n_q_heads % n_kv_heads == 0`
+/// - `out`: `[q_len, n_q_heads * head_dim]`
+/// - `window_size`: optional causal/local sliding window width (keeps keys `k_pos >= q_pos - window + 1`).
+pub fn flashAttentionGqaMT(
+    q: []const f32,
+    k: []const f32,
+    v: []const f32,
+    out: []f32,
+    q_len: usize,
+    k_len: usize,
+    n_q_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    causal: bool,
+    q_offset: usize,
+    window_size: ?usize,
+    n_threads: usize,
+) !void {
+    if (n_q_heads == 0 or n_kv_heads == 0 or head_dim == 0 or n_q_heads % n_kv_heads != 0) return error.InvalidArgument;
+    if (q_len == 0) return;
+    if (n_q_heads == n_kv_heads and window_size == null) {
+        flashAttentionMT(q, k, v, out, q_len, k_len, n_q_heads, head_dim, causal, q_offset, null, n_threads);
+        return;
+    }
+
+    const q_tile: usize = if (q_len >= 64) 32 else q_len;
+    const n_q_tiles: usize = (q_len + q_tile - 1) / @max(q_tile, 1);
+    const Ctx = struct {
+        q: []const f32,
+        k: []const f32,
+        v: []const f32,
+        out: []f32,
+        q_len: usize,
+        k_len: usize,
+        n_q_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        q_tile: usize,
+        n_q_tiles: usize,
+        causal: bool,
+        q_offset: usize,
+        window_size: ?usize,
+    };
+
+    const runTile = struct {
+        fn exec(raw: *anyopaque, task_idx: usize) void {
+            const c: *const Ctx = @ptrCast(@alignCast(raw));
+            const h = task_idx / c.n_q_tiles;
+            const qt = task_idx % c.n_q_tiles;
+            const qi_start = qt * c.q_tile;
+            const qi_end = @min(c.q_len, qi_start + c.q_tile);
+
+            const kv_h = h / (c.n_q_heads / c.n_kv_heads);
+            const q_stride = c.n_q_heads * c.head_dim;
+            const kv_stride = c.n_kv_heads * c.head_dim;
+            const q_hoff = h * c.head_dim;
+            const kv_hoff = kv_h * c.head_dim;
+            const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(c.head_dim)));
+            const BC: usize = 64;
+
+            for (qi_start..qi_end) |qi| {
+                const q_vec = c.q[qi * q_stride + q_hoff ..][0..c.head_dim];
+                const out_vec = c.out[qi * q_stride + q_hoff ..][0..c.head_dim];
+                @memset(out_vec, 0.0);
+
+                const q_abs = c.q_offset + qi;
+                const max_k = if (c.causal) @min(c.k_len, q_abs + 1) else c.k_len;
+                const min_k: usize = if (c.window_size) |w|
+                    if (w == 0) max_k else if (q_abs + 1 > w) @min(max_k, q_abs + 1 - w) else 0
+                else
+                    0;
+                if (min_k >= max_k) continue;
+
+                var m_i: f32 = -math.inf(f32);
+                var l_i: f32 = 0.0;
+                var scores: [BC]f32 = undefined;
+                var probs_blk: [BC]f32 = undefined;
+
+                var k0 = min_k;
+                while (k0 < max_k) : (k0 += BC) {
+                    const k_end = @min(max_k, k0 + BC);
+                    const blk_len = k_end - k0;
+                    var m_blk: f32 = -math.inf(f32);
+                    for (0..blk_len) |bi| {
+                        const k_vec = c.k[(k0 + bi) * kv_stride + kv_hoff ..][0..c.head_dim];
+                        const s = simdDot(q_vec, k_vec) * scale;
+                        scores[bi] = s;
+                        if (s > m_blk) m_blk = s;
+                    }
+                    const m_new = @max(m_i, m_blk);
+                    const alpha = if (m_i == -math.inf(f32)) @as(f32, 0.0) else @exp(m_i - m_new);
+                    if (alpha != 1.0) {
+                        simdScale(out_vec, alpha);
+                        l_i *= alpha;
+                    }
+                    const mv: Vec = @splat(m_new);
+                    var l_acc: Vec = @splat(0.0);
+                    var bi: usize = 0;
+                    while (bi + VecLen <= blk_len) : (bi += VecLen) {
+                        const pv = @exp(@as(Vec, scores[bi..][0..VecLen].*) - mv);
+                        probs_blk[bi..][0..VecLen].* = pv;
+                        l_acc += pv;
+                    }
+                    var l_blk: f32 = @reduce(.Add, l_acc);
+                    while (bi < blk_len) : (bi += 1) {
+                        const p = @exp(scores[bi] - m_new);
+                        probs_blk[bi] = p;
+                        l_blk += p;
+                    }
+                    for (0..blk_len) |b_idx| {
+                        simdAxpy(out_vec, probs_blk[b_idx], c.v[(k0 + b_idx) * kv_stride + kv_hoff ..][0..c.head_dim]);
+                    }
+                    m_i = m_new;
+                    l_i += l_blk;
+                }
+                if (l_i > 0.0) simdScale(out_vec, 1.0 / l_i);
+            }
+        }
+    }.exec;
+
+    const total_tasks = n_q_heads * n_q_tiles;
+    var ctx = Ctx{
+        .q = q,
+        .k = k,
+        .v = v,
+        .out = out,
+        .q_len = q_len,
+        .k_len = k_len,
+        .n_q_heads = n_q_heads,
+        .n_kv_heads = n_kv_heads,
+        .head_dim = head_dim,
+        .q_tile = q_tile,
+        .n_q_tiles = n_q_tiles,
+        .causal = causal,
+        .q_offset = q_offset,
+        .window_size = window_size,
+    };
+    const attn_work = q_len * k_len * head_dim * n_q_heads;
+    const eff_workers = @min(@max(n_threads, 1), attn_work / 262_144 + 1);
+    if (eff_workers > 1 and total_tasks > 1) {
+        thread_pool.parallelFor(total_tasks, 1, eff_workers, @ptrCast(&ctx), runTile);
+    } else {
+        for (0..total_tasks) |ti| runTile(@ptrCast(&ctx), ti);
+    }
+}
+
 pub fn softmaxInplace(logits: []f32) void {
     if (logits.len == 0) return;
     var mv: Vec = @splat(-math.inf(f32));
@@ -1523,4 +1748,72 @@ test "ops activations, norms, RoPE/NeoX RoPE, sinusoidal pos embed, and softmax"
     fillSinusoidalPosEmbed(&pos, 4, 8);
     try std.testing.expectApproxEqAbs(@as(f32, 0.0), pos[0], 1e-6);
     try std.testing.expectApproxEqAbs(@as(f32, 1.0), pos[4], 1e-6);
+}
+
+test "flashAttentionGqaMT, sliding window, embeddingLookup, transpose2D, and elementwise ops" {
+    const a = std.testing.allocator;
+    // Elementwise ops + transpose2D
+    var v = [_]f32{ 1, 2, 3, 4, 5 };
+    const u = [_]f32{ 2, 2, 2, 2, 2 };
+    mulInplace(&v, &u);
+    subInplace(&v, &u);
+    scaleInplace(&v, 0.5);
+    axpyInplace(&v, 1.0, &u);
+    clampInplace(&v, 0.0, 5.0);
+    // (1*2-2)*0.5+2=2, (5*2-2)*0.5+2=6 -> clamped to 5
+    try std.testing.expectApproxEqAbs(@as(f32, 2.0), v[0], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 5.0), v[4], 1e-5);
+
+    const mat = [_]f32{ 1, 2, 3, 4, 5, 6 }; // 2x3
+    var tr: [6]f32 = undefined; // 3x2
+    transpose2D(&mat, &tr, 2, 3);
+    try std.testing.expectEqualSlices(f32, &.{ 1, 4, 2, 5, 3, 6 }, &tr);
+
+    // Quantized Q8_0 embedding lookup
+    var emb_f32: [3 * 32]f32 = undefined;
+    for (0..3) |r| {
+        for (0..32) |c| emb_f32[r * 32 + c] = @as(f32, @floatFromInt(r + 1)) + @as(f32, @floatFromInt(c)) * 0.01;
+    }
+    var emb_q8 = try WeightMatrix.fromQuantized(a, 3, 32, &emb_f32, .q8_0);
+    defer emb_q8.deinit(a);
+    var gathered: [2 * 32]f32 = undefined;
+    try embeddingLookup(&emb_q8, &.{ 2, 0 }, &gathered);
+    try std.testing.expectApproxEqAbs(@as(f32, 3.0), gathered[0], 0.05);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), gathered[32], 0.05);
+    try std.testing.expectError(error.IndexOutOfBounds, embeddingLookup(&emb_q8, &.{3}, &gathered));
+
+    // GQA (4 Q heads, 2 KV heads, head_dim=8) + sliding window = 2 matches naive reference
+    const QLen = 5;
+    const KLen = 5;
+    const NQ = 4;
+    const NKV = 2;
+    const HD = 8;
+    var prng = std.Random.DefaultPrng.init(404);
+    const rng = prng.random();
+    var q: [QLen * NQ * HD]f32 = undefined;
+    var k: [KLen * NKV * HD]f32 = undefined;
+    var vv: [KLen * NKV * HD]f32 = undefined;
+    for (&q) |*x| x.* = rng.float(f32) - 0.5;
+    for (&k) |*x| x.* = rng.float(f32) - 0.5;
+    for (&vv) |*x| x.* = rng.float(f32) - 0.5;
+
+    var out_gqa: [QLen * NQ * HD]f32 = undefined;
+    try flashAttentionGqaMT(&q, &k, &vv, &out_gqa, QLen, KLen, NQ, NKV, HD, true, 0, 2, 1);
+
+    // Verify q_pos=3 only attends to k_pos in {2, 3} with kv_h = h / 2
+    const scale: f32 = 1.0 / @sqrt(@as(f32, HD));
+    for (0..NQ) |h| {
+        const kv_h = h / 2;
+        const qv = q[3 * NQ * HD + h * HD ..][0..HD];
+        var sc: [2]f32 = undefined;
+        for (0..2) |bi| {
+            const kv = k[(2 + bi) * NKV * HD + kv_h * HD ..][0..HD];
+            sc[bi] = simdDot(qv, kv) * scale;
+        }
+        softmaxInplace(&sc);
+        for (0..HD) |d| {
+            const want = sc[0] * vv[2 * NKV * HD + kv_h * HD + d] + sc[1] * vv[3 * NKV * HD + kv_h * HD + d];
+            try std.testing.expectApproxEqAbs(want, out_gqa[3 * NQ * HD + h * HD + d], 1e-5);
+        }
+    }
 }
