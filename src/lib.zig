@@ -29,6 +29,7 @@ pub const conv = @import("conv.zig");
 pub const conv2d = @import("conv2d.zig");
 pub const rnn = @import("rnn.zig");
 pub const spectral = @import("spectral.zig");
+pub const sampling = @import("sampling.zig");
 pub const autograd = @import("autograd.zig");
 
 pub const formats = struct {
