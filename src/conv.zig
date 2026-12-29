@@ -10,6 +10,9 @@ const thread_pool = @import("thread_pool.zig");
 
 pub const WeightMatrix = tensor_mod.WeightMatrix;
 
+const VecLen: usize = if (builtin.cpu.arch == .x86_64) 8 else 4;
+const Vec = @Vector(VecLen, f32);
+
 pub const PadMode = enum {
     zero,
     reflect,
@@ -45,7 +48,13 @@ pub fn foldWeightNorm(
         for (v_row) |v| sq += @as(f64, v) * @as(f64, v);
         const norm: f32 = @max(@as(f32, @floatCast(@sqrt(sq))), eps);
         const scale: f32 = weight_g[o] / norm;
-        for (0..fan_in) |k| dst_row[k] = v_row[k] * scale;
+        const scale_v: Vec = @splat(scale);
+        var k: usize = 0;
+        while (k + VecLen <= fan_in) : (k += VecLen) {
+            const vv: Vec = v_row[k..][0..VecLen].*;
+            dst_row[k..][0..VecLen].* = vv * scale_v;
+        }
+        while (k < fan_in) : (k += 1) dst_row[k] = v_row[k] * scale;
     }
 }
 
@@ -145,15 +154,23 @@ pub fn conv1d(
 
             if (use_dense_sgemm) {
                 // Build col_mat[fan_in, tile_t] so C[c_out, tile_t] = W[c_out, fan_in] @ col_mat[fan_in, tile_t]
+                const len_in_i: isize = @intCast(len_in);
                 for (0..c_in_g) |ic| {
                     const src_ch = input[(in_c_base + ic) * len_in .. (in_c_base + ic + 1) * len_in];
                     for (0..kernel) |k| {
                         const row_idx = ic * kernel + k;
                         const dst = col_buf[row_idx * tile_t .. (row_idx + 1) * tile_t];
                         const k_off: isize = @as(isize, @intCast(k)) * dil_i - pad_i;
-                        for (0..tile_t) |dt| {
-                            const idx = @as(isize, @intCast(t0 + dt)) * stride_i + k_off;
-                            dst[dt] = samplePadded(src_ch, idx, params.pad_mode);
+                        const start_idx = @as(isize, @intCast(t0)) * stride_i + k_off;
+                        const end_idx = start_idx + @as(isize, @intCast(tile_t - 1)) * stride_i;
+                        if (params.stride == 1 and start_idx >= 0 and end_idx < len_in_i) {
+                            const s0: usize = @intCast(start_idx);
+                            @memcpy(dst, src_ch[s0 .. s0 + tile_t]);
+                        } else {
+                            for (0..tile_t) |dt| {
+                                const idx = @as(isize, @intCast(t0 + dt)) * stride_i + k_off;
+                                dst[dt] = samplePadded(src_ch, idx, params.pad_mode);
+                            }
                         }
                     }
                 }
@@ -177,8 +194,14 @@ pub fn conv1d(
                 if (bias) |b| {
                     for (0..c_out) |oc| {
                         const bv = b[oc];
+                        const bv_v: Vec = @splat(bv);
                         const dst = out[oc * len_out + t0 .. oc * len_out + t0 + tile_t];
-                        for (dst) |*v| v.* += bv;
+                        var i: usize = 0;
+                        while (i + VecLen <= tile_t) : (i += VecLen) {
+                            const xv: Vec = dst[i..][0..VecLen].*;
+                            dst[i..][0..VecLen].* = xv + bv_v;
+                        }
+                        while (i < tile_t) : (i += 1) dst[i] += bv;
                     }
                 }
             } else {
