@@ -18,15 +18,53 @@ pub const Tensor = struct {
     }
 
     pub fn init2D(allocator: std.mem.Allocator, rows: usize, cols: usize) !Tensor {
-        const data = try allocator.alloc(f32, rows * cols);
+        const n = try std.math.mul(usize, rows, cols);
+        const data = try allocator.alloc(f32, n);
         @memset(data, 0);
         return .{ .data = data, .shape = .{ rows, cols, 0, 0 }, .ndim = 2, .owned = true };
     }
 
     pub fn init3D(allocator: std.mem.Allocator, d0: usize, d1: usize, d2: usize) !Tensor {
-        const data = try allocator.alloc(f32, d0 * d1 * d2);
+        const n = try std.math.mul(usize, try std.math.mul(usize, d0, d1), d2);
+        const data = try allocator.alloc(f32, n);
         @memset(data, 0);
         return .{ .data = data, .shape = .{ d0, d1, d2, 0 }, .ndim = 3, .owned = true };
+    }
+
+    pub fn init4D(allocator: std.mem.Allocator, d0: usize, d1: usize, d2: usize, d3: usize) !Tensor {
+        const n01 = try std.math.mul(usize, d0, d1);
+        const n23 = try std.math.mul(usize, d2, d3);
+        const n = try std.math.mul(usize, n01, n23);
+        const data = try allocator.alloc(f32, n);
+        @memset(data, 0);
+        return .{ .data = data, .shape = .{ d0, d1, d2, d3 }, .ndim = 4, .owned = true };
+    }
+
+    /// Create an owned tensor by copying `src` with the given shape (1..4 dimensions).
+    pub fn fromSlice(allocator: std.mem.Allocator, dims: []const usize, src: []const f32) !Tensor {
+        if (dims.len == 0 or dims.len > 4) return error.InvalidArgument;
+        var shape = [4]usize{ 0, 0, 0, 0 };
+        var n: usize = 1;
+        for (dims, 0..) |d, i| {
+            shape[i] = d;
+            n = try std.math.mul(usize, n, d);
+        }
+        if (src.len != n) return error.InvalidArgument;
+        const data = try allocator.dupe(f32, src);
+        return .{ .data = data, .shape = shape, .ndim = @intCast(dims.len), .owned = true };
+    }
+
+    /// Create a zero-copy non-owning view over `buf` with the given shape (1..4 dimensions).
+    pub fn view(dims: []const usize, buf: []f32) !Tensor {
+        if (dims.len == 0 or dims.len > 4) return error.InvalidArgument;
+        var shape = [4]usize{ 0, 0, 0, 0 };
+        var n: usize = 1;
+        for (dims, 0..) |d, i| {
+            shape[i] = d;
+            n = try std.math.mul(usize, n, d);
+        }
+        if (buf.len < n) return error.InvalidArgument;
+        return .{ .data = buf[0..n], .shape = shape, .ndim = @intCast(dims.len), .owned = false };
     }
 
     pub fn deinit(self: *const Tensor, allocator: std.mem.Allocator) void {
@@ -35,6 +73,19 @@ pub const Tensor = struct {
 
     pub fn numel(self: *const Tensor) usize {
         return self.data.len;
+    }
+
+    pub fn shapeSlice(self: *const Tensor) []const usize {
+        return self.shape[0..self.ndim];
+    }
+
+    pub fn fill(self: *Tensor, value: f32) void {
+        @memset(self.data, value);
+    }
+
+    pub fn copyFrom(self: *Tensor, src: []const f32) !void {
+        if (src.len != self.data.len) return error.InvalidArgument;
+        @memcpy(self.data, src);
     }
 
     pub fn row(self: *const Tensor, r: usize) []f32 {
@@ -59,9 +110,12 @@ pub const LoraAdapter = struct {
 
     pub fn init(allocator: std.mem.Allocator, out_features: usize, in_features: usize, rank: usize, alpha: f32) !LoraAdapter {
         try validate(rank, alpha);
-        const a = try allocator.alloc(f32, rank * in_features);
+        if (out_features == 0 or in_features == 0) return error.InvalidArgument;
+        const a_len = try std.math.mul(usize, rank, in_features);
+        const b_len = try std.math.mul(usize, out_features, rank);
+        const a = try allocator.alloc(f32, a_len);
         errdefer allocator.free(a);
-        const b = try allocator.alloc(f32, out_features * rank);
+        const b = try allocator.alloc(f32, b_len);
         @memset(b, 0.0); // Standard LoRA zero-init on B so initial delta is exactly 0
         // Kaiming-style uniform init on A
         var prng = std.Random.DefaultPrng.init(0x51a7_104a ^ @as(u64, out_features) ^ (@as(u64, in_features) << 16));
@@ -142,15 +196,18 @@ pub const WeightMatrix = struct {
     gpu: ?*@import("metal.zig").Storage = null,
 
     pub fn initEmpty(allocator: std.mem.Allocator, rows: usize, cols: usize, qtype: QuantType) !WeightMatrix {
-        const total_bytes = rows * qtype.rowBytes(cols);
+        const total_bytes = try std.math.mul(usize, rows, qtype.rowBytes(cols));
         const buf = try allocator.alloc(u8, total_bytes);
         @memset(buf, 0);
         return .{ .rows = rows, .cols = cols, .qtype = qtype, .bytes = buf, .owned = true };
     }
 
     pub fn fromF32(allocator: std.mem.Allocator, rows: usize, cols: usize, src: []const f32) !WeightMatrix {
-        const buf = try allocator.alloc(u8, rows * cols * 4);
-        @memcpy(buf, std.mem.sliceAsBytes(src[0 .. rows * cols]));
+        const n = try std.math.mul(usize, rows, cols);
+        if (src.len < n) return error.InvalidArgument;
+        const total_bytes = try std.math.mul(usize, n, @sizeOf(f32));
+        const buf = try allocator.alloc(u8, total_bytes);
+        @memcpy(buf, std.mem.sliceAsBytes(src[0..n]));
         return .{ .rows = rows, .cols = cols, .qtype = .f32, .bytes = buf, .owned = true };
     }
 
@@ -174,6 +231,7 @@ pub const WeightMatrix = struct {
     pub fn mutableBytes(self: *WeightMatrix) []u8 {
         std.debug.assert(self.owned);
         if (self.pack) |p| p.clear();
+        if (self.gpu) |gpu| gpu.clear();
         return @constCast(self.bytes);
     }
 
@@ -186,10 +244,55 @@ pub const WeightMatrix = struct {
 
     /// Dequantize entire matrix into a caller-owned FP32 slice (for conversion/quantization/training).
     pub fn toF32Alloc(self: *const WeightMatrix, allocator: std.mem.Allocator) ![]f32 {
-        const out = try allocator.alloc(f32, self.rows * self.cols);
+        const n = try std.math.mul(usize, self.rows, self.cols);
+        const out = try allocator.alloc(f32, n);
         for (0..self.rows) |r| {
             quant.dequantizeRow(self.qtype, self.rowSlice(r), out[r * self.cols .. (r + 1) * self.cols]);
         }
         return out;
     }
 };
+
+test "Tensor 1D-4D, fromSlice, view, fill, copyFrom, and overflow checks" {
+    const a = std.testing.allocator;
+    var t4 = try Tensor.init4D(a, 2, 3, 4, 5);
+    defer t4.deinit(a);
+    try std.testing.expectEqual(@as(u8, 4), t4.ndim);
+    try std.testing.expectEqual(@as(usize, 120), t4.numel());
+    try std.testing.expectEqualSlices(usize, &.{ 2, 3, 4, 5 }, t4.shapeSlice());
+    t4.fill(2.5);
+    try std.testing.expectEqual(@as(f32, 2.5), t4.data[119]);
+
+    const src = [_]f32{ 1, 2, 3, 4, 5, 6 };
+    var t2 = try Tensor.fromSlice(a, &.{ 2, 3 }, &src);
+    defer t2.deinit(a);
+    try std.testing.expectEqualSlices(f32, &.{ 4, 5, 6 }, t2.row(1));
+
+    var backing = [_]f32{ 10, 20, 30, 40 };
+    var v = try Tensor.view(&.{ 2, 2 }, &backing);
+    defer v.deinit(a);
+    try std.testing.expect(!v.owned);
+    try v.copyFrom(&.{ 7, 8, 9, 10 });
+    try std.testing.expectEqual(@as(f32, 10), backing[3]);
+
+    try std.testing.expectError(error.Overflow, Tensor.init2D(a, std.math.maxInt(usize), 2));
+    try std.testing.expectError(error.InvalidArgument, Tensor.fromSlice(a, &.{ 2, 2 }, &src));
+    try std.testing.expectError(error.InvalidArgument, LoraAdapter.init(a, 4, 0, 2, 4.0));
+}
+
+test "WeightMatrix fromF32 validation and round-trip" {
+    const a = std.testing.allocator;
+    const vals = [_]f32{ 1.0, -2.0, 3.0, 4.0 };
+    try std.testing.expectError(error.InvalidArgument, WeightMatrix.fromF32(a, 2, 3, &vals));
+
+    var wm = try WeightMatrix.fromF32(a, 2, 2, &vals);
+    defer wm.deinit(a);
+    const out = try wm.toF32Alloc(a);
+    defer a.free(out);
+    try std.testing.expectEqualSlices(f32, &vals, out);
+
+    var lora = try LoraAdapter.init(a, 2, 2, 2, 4.0);
+    defer lora.deinit(a);
+    for (lora.b) |v| try std.testing.expectEqual(@as(f32, 0.0), v);
+    for (lora.a) |v| try std.testing.expect(std.math.isFinite(v));
+}

@@ -1175,10 +1175,20 @@ pub const Storage = struct {
         return storage;
     }
 
-    pub fn destroy(self: *Storage, a: std.mem.Allocator) void {
+    pub fn clear(self: *Storage) void {
         if (comptime enabled) {
-            if (self.buf != null) Impl.send1Void(self.buf, Impl.sel_registerName("release"));
+            const io = std.Io.Threaded.global_single_threaded.io();
+            self.lock.lockUncancelable(io);
+            defer self.lock.unlock(io);
+            if (self.buf != null) {
+                Impl.send1Void(self.buf, Impl.sel_registerName("release"));
+                self.buf = null;
+            }
         }
+    }
+
+    pub fn destroy(self: *Storage, a: std.mem.Allocator) void {
+        self.clear();
         a.destroy(self);
     }
 };
