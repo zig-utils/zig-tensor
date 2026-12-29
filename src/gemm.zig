@@ -88,8 +88,14 @@ pub fn sgemm(
     if (beta == 0.0) {
         for (0..m) |i| @memset(c[i * ldc .. i * ldc + n], 0.0);
     } else if (beta != 1.0) {
+        const bv: Vec = @splat(beta);
         for (0..m) |i| {
-            for (c[i * ldc .. i * ldc + n]) |*v| v.* *= beta;
+            const crow = c[i * ldc .. i * ldc + n];
+            var j: usize = 0;
+            while (j + VecLen <= n) : (j += VecLen) {
+                crow[j..][0..VecLen].* = @as(Vec, crow[j..][0..VecLen].*) * bv;
+            }
+            while (j < n) : (j += 1) crow[j] *= beta;
         }
     }
     if (k == 0 or alpha == 0.0) return;
@@ -321,11 +327,46 @@ fn sgemmTN(m: usize, n: usize, k: usize, alpha: f32, a: []const f32, lda: usize,
 }
 
 fn sgemmTT(m: usize, n: usize, k: usize, alpha: f32, a: []const f32, lda: usize, b: []const f32, ldb: usize, c: []f32, ldc: usize) void {
-    for (0..m) |i| {
-        for (0..n) |j| {
-            var s: f32 = 0.0;
-            for (0..k) |p| s += a[p * lda + i] * b[j * ldb + p];
-            c[i * ldc + j] += alpha * s;
+    const BM: usize = 64;
+    const BN: usize = 64;
+    const BK: usize = 64;
+    var row0: usize = 0;
+    while (row0 < m) : (row0 += BM) {
+        const i_end = @min(m, row0 + BM);
+        var j0: usize = 0;
+        while (j0 < n) : (j0 += BN) {
+            const j_end = @min(n, j0 + BN);
+            var p0: usize = 0;
+            while (p0 < k) : (p0 += BK) {
+                const p_end = @min(k, p0 + BK);
+                for (j0..j_end) |j| {
+                    const brow = b[j * ldb ..];
+                    var i = row0;
+                    while (i + 4 <= i_end) : (i += 4) {
+                        var s0: f32 = 0.0;
+                        var s1: f32 = 0.0;
+                        var s2: f32 = 0.0;
+                        var s3: f32 = 0.0;
+                        for (p0..p_end) |p| {
+                            const bv = brow[p];
+                            const arow = a[p * lda + i ..][0..4];
+                            s0 += arow[0] * bv;
+                            s1 += arow[1] * bv;
+                            s2 += arow[2] * bv;
+                            s3 += arow[3] * bv;
+                        }
+                        c[(i + 0) * ldc + j] += alpha * s0;
+                        c[(i + 1) * ldc + j] += alpha * s1;
+                        c[(i + 2) * ldc + j] += alpha * s2;
+                        c[(i + 3) * ldc + j] += alpha * s3;
+                    }
+                    while (i < i_end) : (i += 1) {
+                        var s: f32 = 0.0;
+                        for (p0..p_end) |p| s += a[p * lda + i] * brow[p];
+                        c[i * ldc + j] += alpha * s;
+                    }
+                }
+            }
         }
     }
 }
@@ -371,54 +412,71 @@ pub fn linearForwardEx(
     }
 
     // Tier 2: FP32 fast path (uses Apple Accelerate AMX when enabled, else multi-threaded 4x4 SIMD SGEMM!)
-    if (full_range and w.qtype == .f32) {
-        const wf = w.asF32().?;
-        const f32_workers: usize = @min(@max(n_threads, 1), thread_pool.MaxWorkers);
-        const use_amx = (comptime build_options.use_accelerate and builtin.os.tag == .macos) and (m * n * k >= 16_384);
-        if (!use_amx and f32_workers > 1 and m >= 8 and m * n * k >= 262_144) {
-            const tile_m: usize = 8;
-            const n_tiles = (m + tile_m - 1) / tile_m;
-            const F32Ctx = struct { m: usize, n: usize, k: usize, x: []const f32, wf: []const f32, bias: ?[]const f32, y: []f32 };
-            var fctx = F32Ctx{ .m = m, .n = n, .k = k, .x = x, .wf = wf, .bias = bias, .y = y };
-            thread_pool.parallelFor(n_tiles, 1, f32_workers, @ptrCast(&fctx), struct {
-                fn run(raw: *anyopaque, ti: usize) void {
-                    const c: *const F32Ctx = @ptrCast(@alignCast(raw));
-                    const r0 = ti * tile_m;
-                    const r1 = @min(c.m, r0 + tile_m);
-                    @memset(c.y[r0 * c.n .. r1 * c.n], 0.0);
-                    sgemmNTRows(r0, r1, c.n, c.k, 1.0, c.x, c.k, c.wf, c.k, c.y, c.n);
-                    if (c.bias) |b| addBiasSimd(r1 - r0, c.n, b, c.y[r0 * c.n .. r1 * c.n]);
-                }
-            }.run);
-        } else if (!use_amx and f32_workers > 1 and m < 8 and m * n * k >= 262_144) {
-            // M=1..7 wide-N (e.g. 51,865-row FP32 vocab head!): shard N across cores!
-            const tile_n: usize = 32;
-            const n_tiles = (n + tile_n - 1) / tile_n;
-            const steal_chunk = @min(@as(usize, 16), @max(@as(usize, 1), n_tiles / (f32_workers * 8)));
-            const F32NCtx = struct { m: usize, n: usize, k: usize, x: []const f32, wf: []const f32, bias: ?[]const f32, y: []f32 };
-            var fctx = F32NCtx{ .m = m, .n = n, .k = k, .x = x, .wf = wf, .bias = bias, .y = y };
-            thread_pool.parallelFor(n_tiles, steal_chunk, f32_workers, @ptrCast(&fctx), struct {
-                fn run(raw: *anyopaque, ti: usize) void {
-                    const c: *const F32NCtx = @ptrCast(@alignCast(raw));
-                    const j0 = ti * tile_n;
-                    const j1 = @min(c.n, j0 + tile_n);
-                    const cols = j1 - j0;
-                    for (0..c.m) |ri| @memset(c.y[ri * c.n + j0 .. ri * c.n + j1], 0.0);
-                    sgemmNTRows(0, c.m, cols, c.k, 1.0, c.x, c.k, c.wf[j0 * c.k .. j1 * c.k], c.k, c.y[j0..], c.n);
-                    if (c.bias) |b| {
-                        for (0..c.m) |ri| {
-                            const yrow = c.y[ri * c.n + j0 .. ri * c.n + j1];
-                            for (0..cols) |o| yrow[o] += b[j0 + o];
+    if (w.qtype == .f32) {
+        if (w.asF32()) |wf| {
+            if (!full_range) {
+                const cols = row_end - row_start;
+                sgemm(false, true, m, cols, k, 1.0, x, k, wf[row_start * k .. row_end * k], k, 0.0, y[row_start..], n);
+                if (bias) |b| {
+                    const b_slice = b[row_start..row_end];
+                    for (0..m) |i| {
+                        const yrow = y[i * n + row_start .. i * n + row_end];
+                        var j: usize = 0;
+                        while (j + VecLen <= cols) : (j += VecLen) {
+                            yrow[j..][0..VecLen].* = @as(Vec, yrow[j..][0..VecLen].*) + @as(Vec, b_slice[j..][0..VecLen].*);
                         }
+                        while (j < cols) : (j += 1) yrow[j] += b_slice[j];
                     }
                 }
-            }.run);
-        } else {
-            sgemm(false, true, m, n, k, 1.0, x, k, wf, k, 0.0, y, n);
-            addBiasSimd(m, n, bias, y);
+                return;
+            }
+            const f32_workers: usize = @min(@max(n_threads, 1), thread_pool.MaxWorkers);
+            const use_amx = (comptime build_options.use_accelerate and builtin.os.tag == .macos) and (m * n * k >= 16_384);
+            if (!use_amx and f32_workers > 1 and m >= 8 and m * n * k >= 262_144) {
+                const tile_m: usize = 8;
+                const n_tiles = (m + tile_m - 1) / tile_m;
+                const F32Ctx = struct { m: usize, n: usize, k: usize, x: []const f32, wf: []const f32, bias: ?[]const f32, y: []f32 };
+                var fctx = F32Ctx{ .m = m, .n = n, .k = k, .x = x, .wf = wf, .bias = bias, .y = y };
+                thread_pool.parallelFor(n_tiles, 1, f32_workers, @ptrCast(&fctx), struct {
+                    fn run(raw: *anyopaque, ti: usize) void {
+                        const c: *const F32Ctx = @ptrCast(@alignCast(raw));
+                        const r0 = ti * tile_m;
+                        const r1 = @min(c.m, r0 + tile_m);
+                        @memset(c.y[r0 * c.n .. r1 * c.n], 0.0);
+                        sgemmNTRows(r0, r1, c.n, c.k, 1.0, c.x, c.k, c.wf, c.k, c.y, c.n);
+                        if (c.bias) |b| addBiasSimd(r1 - r0, c.n, b, c.y[r0 * c.n .. r1 * c.n]);
+                    }
+                }.run);
+            } else if (!use_amx and f32_workers > 1 and m < 8 and m * n * k >= 262_144) {
+                // M=1..7 wide-N (e.g. 51,865-row FP32 vocab head!): shard N across cores!
+                const tile_n: usize = 32;
+                const n_tiles = (n + tile_n - 1) / tile_n;
+                const steal_chunk = @min(@as(usize, 16), @max(@as(usize, 1), n_tiles / (f32_workers * 8)));
+                const F32NCtx = struct { m: usize, n: usize, k: usize, x: []const f32, wf: []const f32, bias: ?[]const f32, y: []f32 };
+                var fctx = F32NCtx{ .m = m, .n = n, .k = k, .x = x, .wf = wf, .bias = bias, .y = y };
+                thread_pool.parallelFor(n_tiles, steal_chunk, f32_workers, @ptrCast(&fctx), struct {
+                    fn run(raw: *anyopaque, ti: usize) void {
+                        const c: *const F32NCtx = @ptrCast(@alignCast(raw));
+                        const j0 = ti * tile_n;
+                        const j1 = @min(c.n, j0 + tile_n);
+                        const cols = j1 - j0;
+                        for (0..c.m) |ri| @memset(c.y[ri * c.n + j0 .. ri * c.n + j1], 0.0);
+                        sgemmNTRows(0, c.m, cols, c.k, 1.0, c.x, c.k, c.wf[j0 * c.k .. j1 * c.k], c.k, c.y[j0..], c.n);
+                        if (c.bias) |b| {
+                            for (0..c.m) |ri| {
+                                const yrow = c.y[ri * c.n + j0 .. ri * c.n + j1];
+                                for (0..cols) |o| yrow[o] += b[j0 + o];
+                            }
+                        }
+                    }
+                }.run);
+            } else {
+                sgemm(false, true, m, n, k, 1.0, x, k, wf, k, 0.0, y, n);
+                addBiasSimd(m, n, bias, y);
+            }
+            applyLoraResidual(m, w, x, y);
+            return;
         }
-        applyLoraResidual(m, w, x, y);
-        return;
     }
 
     // Tier 2b: Apple Accelerate AMX tiled dequant-SGEMM for large-M encoder/prefill projections!
@@ -744,7 +802,7 @@ pub fn linearForwardMultiEx(
 
     for (targets[0..n_targs]) |t| applyLoraResidual(m, t.w, x, t.y);
     if (targets.len > 64) {
-        for (targets[64..]) |t| linearForward(m, t.w, x, t.bias, t.y, n_threads);
+        for (targets[64..]) |t| linearForwardEx(m, t.w, x, t.bias, t.y, 0, t.w.rows, q8_scratch, n_threads);
     }
 }
 
@@ -967,6 +1025,87 @@ test "linearForward with F32, Q8_0, and LoRA matches exact reference" {
     defer a.free(y_q8);
     linearForward(M, &wm_q8, x, bias, y_q8, 2);
     for (y_f32, y_q8) |r, v| try std.testing.expectApproxEqAbs(r, v, 0.25);
+
+    // Partial row-range FP32 fast path
+    const y_part = try a.alloc(f32, M * N);
+    defer a.free(y_part);
+    @memset(y_part, -999.0);
+    linearForwardEx(M, &wm, x, bias, y_part, 8, 20, null, 1);
+    for (0..M) |i| {
+        for (8..20) |j| try std.testing.expectApproxEqAbs(y_f32[i * N + j], y_part[i * N + j], 1e-4);
+        try std.testing.expectEqual(@as(f32, -999.0), y_part[i * N + 0]);
+    }
+
+    // LoRA residual: Y_lora = Y_base + (alpha/r) * (X @ A^T) @ B^T
+    const lora = try tensor_mod.LoraAdapter.init(a, N, K, 4, 8.0);
+    for (lora.b) |*v| v.* = rng.float(f32) - 0.5;
+    wm.lora = lora;
+    const y_lora = try a.alloc(f32, M * N);
+    defer a.free(y_lora);
+    linearForward(M, &wm, x, bias, y_lora, 1);
+    for (0..M) |i| {
+        var h: [4]f32 = .{ 0, 0, 0, 0 };
+        for (0..4) |r| {
+            var s: f32 = 0;
+            for (0..K) |p| s += x[i * K + p] * lora.a[r * K + p];
+            h[r] = s * lora.scale;
+        }
+        for (0..N) |j| {
+            var delta: f32 = 0;
+            for (0..4) |r| delta += h[r] * lora.b[j * 4 + r];
+            try std.testing.expectApproxEqAbs(y_f32[i * N + j] + delta, y_lora[i * N + j], 1e-4);
+        }
+    }
+}
+
+test "sgemm NN, NT, TN, TT with alpha and beta matches scalar reference" {
+    const M: usize = 7;
+    const N: usize = 13;
+    const K: usize = 11;
+    var prng = std.Random.DefaultPrng.init(31415);
+    const rng = prng.random();
+
+    var a_nn: [M * K]f32 = undefined;
+    var a_t: [K * M]f32 = undefined;
+    var b_nn: [K * N]f32 = undefined;
+    var b_t: [N * K]f32 = undefined;
+    var c_init: [M * N]f32 = undefined;
+    for (0..M) |i| {
+        for (0..K) |p| {
+            const v = rng.float(f32) * 2.0 - 1.0;
+            a_nn[i * K + p] = v;
+            a_t[p * M + i] = v;
+        }
+    }
+    for (0..K) |p| {
+        for (0..N) |j| {
+            const v = rng.float(f32) * 2.0 - 1.0;
+            b_nn[p * N + j] = v;
+            b_t[j * K + p] = v;
+        }
+    }
+    for (&c_init) |*v| v.* = rng.float(f32) - 0.5;
+
+    const alpha: f32 = 1.75;
+    const beta: f32 = -0.5;
+    var ref: [M * N]f32 = undefined;
+    for (0..M) |i| {
+        for (0..N) |j| {
+            var s: f32 = 0.0;
+            for (0..K) |p| s += a_nn[i * K + p] * b_nn[p * N + j];
+            ref[i * N + j] = alpha * s + beta * c_init[i * N + j];
+        }
+    }
+
+    inline for (.{ .{ false, false }, .{ false, true }, .{ true, false }, .{ true, true } }) |pair| {
+        var c = c_init;
+        const a_buf = if (pair[0]) &a_t else &a_nn;
+        const lda = if (pair[0]) M else K;
+        const b_buf = if (pair[1]) &b_t else &b_nn;
+        const ldb = if (pair[1]) K else N;
+        sgemm(pair[0], pair[1], M, N, K, alpha, a_buf, lda, b_buf, ldb, beta, &c, N);
+        for (ref, c) |want, got| try std.testing.expectApproxEqAbs(want, got, 1e-4);
+    }
 }
 
 test "Apple backend parity against scalar matrix products" {

@@ -34,6 +34,15 @@ pub const CrossKVCache = struct {
         self.* = undefined;
     }
 
+    pub fn reset(self: *CrossKVCache) void {
+        self.enc_len = 0;
+    }
+
+    pub fn setEncLen(self: *CrossKVCache, new_len: usize) !void {
+        if (new_len > self.max_enc_len) return error.CapacityExceeded;
+        self.enc_len = new_len;
+    }
+
     pub fn layerK(self: *const CrossKVCache, layer: usize) []f32 {
         const stride = self.max_enc_len * self.d_model;
         return self.k[layer * stride .. layer * stride + self.enc_len * self.d_model];
@@ -88,6 +97,19 @@ pub const SelfKVCache = struct {
 
     pub fn reset(self: *SelfKVCache) void {
         self.len = 0;
+    }
+
+    pub fn remaining(self: *const SelfKVCache) usize {
+        return self.max_ctx - @min(self.len, self.max_ctx);
+    }
+
+    pub fn isFull(self: *const SelfKVCache) bool {
+        return self.len >= self.max_ctx;
+    }
+
+    pub fn advance(self: *SelfKVCache, count: usize) !void {
+        if (count > self.remaining()) return error.CapacityExceeded;
+        self.len += count;
     }
 
     /// Instant O(1) rollback for speculative decoding draft rejection!
@@ -157,4 +179,17 @@ test "SelfKVCache copyPrefixFrom and truncate" {
 
     c2.truncate(1);
     try std.testing.expectEqual(@as(usize, 1), c2.len);
+    try std.testing.expectEqual(@as(usize, 15), c2.remaining());
+    try std.testing.expect(!c2.isFull());
+    try c2.advance(15);
+    try std.testing.expect(c2.isFull());
+    try std.testing.expectError(error.CapacityExceeded, c2.advance(1));
+
+    var cross = try CrossKVCache.init(a, 2, 8, 4);
+    defer cross.deinit(a);
+    try cross.setEncLen(5);
+    try std.testing.expectEqual(@as(usize, 20), cross.layerK(0).len);
+    try std.testing.expectError(error.CapacityExceeded, cross.setEncLen(9));
+    cross.reset();
+    try std.testing.expectEqual(@as(usize, 0), cross.enc_len);
 }
