@@ -132,28 +132,40 @@ pub inline fn erfApprox(x: f64) f64 {
 
 pub fn siluInplace(x: []f32) void {
     const one_v: Vec = @splat(1.0);
+    const lo_v: Vec = @splat(-80.0);
+    const hi_v: Vec = @splat(80.0);
+    const zero_v: Vec = @splat(0.0);
     var i: usize = 0;
     while (i + VecLen <= x.len) : (i += VecLen) {
         const xv: Vec = x[i..][0..VecLen].*;
-        x[i..][0..VecLen].* = xv / (one_v + @exp(-xv));
+        const clamped = @min(hi_v, @max(lo_v, xv));
+        const res = xv / (one_v + @exp(-clamped));
+        x[i..][0..VecLen].* = @select(f32, xv <= lo_v, zero_v, res);
     }
     while (i < x.len) : (i += 1) {
-        x[i] = x[i] / (1.0 + @exp(-x[i]));
+        const v = x[i];
+        x[i] = if (v <= -80.0) 0.0 else v / (1.0 + @exp(-@min(v, 80.0)));
     }
 }
 
 /// SwiGLU gated activation: `out[i] = silu(gate[i]) * up[i]`.
 pub fn swiglu(gate: []const f32, up: []const f32, out: []f32) void {
     const one_v: Vec = @splat(1.0);
+    const lo_v: Vec = @splat(-80.0);
+    const hi_v: Vec = @splat(80.0);
+    const zero_v: Vec = @splat(0.0);
     var i: usize = 0;
     while (i + VecLen <= out.len) : (i += VecLen) {
         const gv: Vec = gate[i..][0..VecLen].*;
         const uv: Vec = up[i..][0..VecLen].*;
-        out[i..][0..VecLen].* = (gv / (one_v + @exp(-gv))) * uv;
+        const clamped = @min(hi_v, @max(lo_v, gv));
+        const silu_g = @select(f32, gv <= lo_v, zero_v, gv / (one_v + @exp(-clamped)));
+        out[i..][0..VecLen].* = silu_g * uv;
     }
     while (i < out.len) : (i += 1) {
         const g = gate[i];
-        out[i] = (g / (1.0 + @exp(-g))) * up[i];
+        const silu_g = if (g <= -80.0) 0.0 else g / (1.0 + @exp(-@min(g, 80.0)));
+        out[i] = silu_g * up[i];
     }
 }
 
@@ -385,6 +397,81 @@ pub fn applyRoPE(
     }
 }
 
+/// Apply split-half ("NeoX" / Llama / Qwen / Mistral) Rotary Position Embedding in-place
+/// to `[seq_len, n_heads, head_dim]` where rotary pairs are `(i, i + rotary_dim/2)`.
+pub fn applyRoPENeoX(
+    x: []f32,
+    seq_len: usize,
+    n_heads: usize,
+    head_dim: usize,
+    rotary_dim: usize,
+    pos_offset: usize,
+    theta: f64,
+) void {
+    const half = rotary_dim / 2;
+    if (half == 0 or seq_len == 0 or n_heads == 0) return;
+    const d_model = n_heads * head_dim;
+
+    var inv_freq_buf: [256]f64 = undefined;
+    const use_cache = half <= inv_freq_buf.len;
+    if (use_cache) {
+        const inv_rd = 1.0 / @as(f64, @floatFromInt(rotary_dim));
+        for (0..half) |i| {
+            inv_freq_buf[i] = 1.0 / math.pow(f64, theta, @as(f64, @floatFromInt(2 * i)) * inv_rd);
+        }
+    }
+
+    var cos_buf: [256]f32 = undefined;
+    var sin_buf: [256]f32 = undefined;
+    for (0..seq_len) |t| {
+        const pos: f64 = @floatFromInt(pos_offset + t);
+        if (use_cache) {
+            for (0..half) |i| {
+                const angle = pos * inv_freq_buf[i];
+                cos_buf[i] = @floatCast(@cos(angle));
+                sin_buf[i] = @floatCast(@sin(angle));
+            }
+            for (0..n_heads) |h| {
+                const base = t * d_model + h * head_dim;
+                const lo = x[base .. base + half];
+                const hi = x[base + half .. base + 2 * half];
+                var i: usize = 0;
+                while (i + VecLen <= half) : (i += VecLen) {
+                    const x0: Vec = lo[i..][0..VecLen].*;
+                    const x1: Vec = hi[i..][0..VecLen].*;
+                    const cv: Vec = cos_buf[i..][0..VecLen].*;
+                    const sv: Vec = sin_buf[i..][0..VecLen].*;
+                    lo[i..][0..VecLen].* = @mulAdd(Vec, x0, cv, -(x1 * sv));
+                    hi[i..][0..VecLen].* = @mulAdd(Vec, x0, sv, x1 * cv);
+                }
+                while (i < half) : (i += 1) {
+                    const c = cos_buf[i];
+                    const s = sin_buf[i];
+                    const x0 = lo[i];
+                    const x1 = hi[i];
+                    lo[i] = x0 * c - x1 * s;
+                    hi[i] = x0 * s + x1 * c;
+                }
+            }
+        } else {
+            const inv_rd = 1.0 / @as(f64, @floatFromInt(rotary_dim));
+            for (0..half) |i| {
+                const freq = 1.0 / math.pow(f64, theta, @as(f64, @floatFromInt(2 * i)) * inv_rd);
+                const angle = pos * freq;
+                const c: f32 = @floatCast(@cos(angle));
+                const s: f32 = @floatCast(@sin(angle));
+                for (0..n_heads) |h| {
+                    const base = t * d_model + h * head_dim;
+                    const x0 = x[base + i];
+                    const x1 = x[base + half + i];
+                    x[base + i] = x0 * c - x1 * s;
+                    x[base + half + i] = x0 * s + x1 * c;
+                }
+            }
+        }
+    }
+}
+
 /// 1D Convolution writing directly into sequence-first `[out_len, out_channels]` layout!
 /// Eliminates the double transpose + extra buffer allocation on Whisper's Conv1/Conv2 stem!
 pub fn conv1dSeqFirst(
@@ -464,14 +551,23 @@ pub fn conv1dSeqFirstScratch(
             const c: *const Im2ColCtx = @ptrCast(@alignCast(raw));
             const dst_row = c.cols[t * c.col_k .. (t + 1) * c.col_k];
             const center: isize = @as(isize, @intCast(t * c.stride)) - @as(isize, @intCast(c.padding));
-            for (0..c.in_channels) |ch| {
-                const in_c = c.input[ch * c.in_len .. (ch + 1) * c.in_len];
-                for (0..c.kernel_size) |ki| {
-                    const pos = center + @as(isize, @intCast(ki));
-                    dst_row[ch * c.kernel_size + ki] = if (pos >= 0 and pos < @as(isize, @intCast(c.in_len)))
-                        in_c[@intCast(pos)]
-                    else
-                        0.0;
+            const in_len_i: isize = @intCast(c.in_len);
+            if (center >= 0 and center + @as(isize, @intCast(c.kernel_size)) <= in_len_i) {
+                const c0: usize = @intCast(center);
+                for (0..c.in_channels) |ch| {
+                    const in_c = c.input[ch * c.in_len .. (ch + 1) * c.in_len];
+                    @memcpy(dst_row[ch * c.kernel_size ..][0..c.kernel_size], in_c[c0 .. c0 + c.kernel_size]);
+                }
+            } else {
+                for (0..c.in_channels) |ch| {
+                    const in_c = c.input[ch * c.in_len .. (ch + 1) * c.in_len];
+                    for (0..c.kernel_size) |ki| {
+                        const pos = center + @as(isize, @intCast(ki));
+                        dst_row[ch * c.kernel_size + ki] = if (pos >= 0 and pos < in_len_i)
+                            in_c[@intCast(pos)]
+                        else
+                            0.0;
+                    }
                 }
             }
         }
@@ -649,62 +745,12 @@ pub fn conv1d(
 ) !void {
     const out_channels = weight.rows;
     const out_len = (in_len + 2 * padding - kernel_size) / stride + 1;
-    const col_k = in_channels * kernel_size;
-
-    // Build im2col matrix [out_len, in_channels * kernel_size] (parallelized across worker pool!)
-    const cols = try allocator.alloc(f32, out_len * col_k);
-    defer allocator.free(cols);
-
-    const workers = @min(@max(n_threads, 1), thread_pool.MaxWorkers);
-    const Im2ColCtx = struct {
-        input: []const f32,
-        cols: []f32,
-        in_channels: usize,
-        in_len: usize,
-        kernel_size: usize,
-        stride: usize,
-        padding: usize,
-        col_k: usize,
-    };
-    const runIm2Col = struct {
-        fn exec(raw: *anyopaque, t: usize) void {
-            const c: *const Im2ColCtx = @ptrCast(@alignCast(raw));
-            const dst_row = c.cols[t * c.col_k .. (t + 1) * c.col_k];
-            const center: isize = @as(isize, @intCast(t * c.stride)) - @as(isize, @intCast(c.padding));
-            for (0..c.in_channels) |ch| {
-                const in_c = c.input[ch * c.in_len .. (ch + 1) * c.in_len];
-                for (0..c.kernel_size) |ki| {
-                    const pos = center + @as(isize, @intCast(ki));
-                    dst_row[ch * c.kernel_size + ki] = if (pos >= 0 and pos < @as(isize, @intCast(c.in_len)))
-                        in_c[@intCast(pos)]
-                    else
-                        0.0;
-                }
-            }
-        }
-    }.exec;
-    var i2c_ctx = Im2ColCtx{
-        .input = input,
-        .cols = cols,
-        .in_channels = in_channels,
-        .in_len = in_len,
-        .kernel_size = kernel_size,
-        .stride = stride,
-        .padding = padding,
-        .col_k = col_k,
-    };
-    if (workers > 1 and out_len >= 64) {
-        thread_pool.parallelFor(out_len, 16, workers, @ptrCast(&i2c_ctx), runIm2Col);
-    } else {
-        for (0..out_len) |t| runIm2Col(@ptrCast(&i2c_ctx), t);
-    }
-
-    // Compute Y_t[out_len, out_channels] = cols @ W^T + bias
     const yt = try allocator.alloc(f32, out_len * out_channels);
     defer allocator.free(yt);
-    gemm.linearForward(out_len, weight, cols, bias, yt, n_threads);
+    try conv1dSeqFirst(allocator, input, in_channels, in_len, weight, bias, kernel_size, stride, padding, yt, n_threads);
 
     // Parallel transpose [out_len, out_channels] -> [out_channels, out_len]
+    const workers = @min(@max(n_threads, 1), thread_pool.MaxWorkers);
     const TrCtx = struct { yt: []const f32, output: []f32, out_channels: usize, out_len: usize };
     const runTr = struct {
         fn exec(raw: *anyopaque, oc: usize) void {
@@ -1245,6 +1291,10 @@ pub fn softmaxInplace(logits: []f32) void {
     while (i < logits.len) : (i += 1) {
         if (logits[i] > m) m = logits[i];
     }
+    if (!math.isFinite(m)) {
+        @memset(logits, 0.0);
+        return;
+    }
     const m_splat: Vec = @splat(m);
     var sum_v: Vec = @splat(0.0);
     i = 0;
@@ -1274,6 +1324,7 @@ pub fn logSoftmaxInplace(logits: []f32) void {
     while (i < logits.len) : (i += 1) {
         if (logits[i] > m) m = logits[i];
     }
+    if (!math.isFinite(m)) return;
     // SIMD-block cutoff skip (`v < m - 22.0` contributes < 2.8e-10) for 10x+ faster 51k-vocab logSoftmax!
     const cutoff = m - 22.0;
     const cut_v: Vec = @splat(cutoff);
@@ -1402,4 +1453,74 @@ test "flashAttention matches naive dense attention to 1e-5 (bidirectional and ca
     try conv1dSeqFirst(a, &in_cf, InCh, InLen, &wm, null, 3, 2, 1, &y_ref, 1);
     try conv1dSeqToSeqEx(a, &in_sf, InCh, InLen, &wm, null, 3, 2, 1, &y_s2s, null, 1);
     for (y_ref, y_s2s) |r, s| try std.testing.expectApproxEqAbs(r, s, 1e-5);
+}
+
+test "ops activations, norms, RoPE/NeoX RoPE, sinusoidal pos embed, and softmax" {
+    // GELU, SiLU, SwiGLU (including -inf safety)
+    var g = [_]f32{ -3.0, -1.0, 0.0, 1.0, 3.0, 0.5, -0.5, 2.0, -2.0 };
+    geluInplace(&g);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), g[2], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.8413447), g[3], 1e-4);
+
+    var s = [_]f32{ -math.inf(f32), -100.0, 0.0, 1.0, 2.0, -1.0, 0.5, 3.0, -math.inf(f32) };
+    siluInplace(&s);
+    try std.testing.expectEqual(@as(f32, 0.0), s[0]);
+    try std.testing.expectEqual(@as(f32, 0.0), s[8]);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.7310586), s[3], 1e-5);
+
+    const gate = [_]f32{ 0.0, 1.0, -100.0, 2.0, -math.inf(f32) };
+    const up = [_]f32{ 3.0, 2.0, 5.0, -1.0, 4.0 };
+    var sw: [5]f32 = undefined;
+    swiglu(&gate, &up, &sw);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), sw[0], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.4621172), sw[1], 1e-5);
+    try std.testing.expectEqual(@as(f32, 0.0), sw[4]);
+
+    // LayerNorm & RMSNorm
+    const x_ln = [_]f32{ 1, 2, 3, 4, 5, 6, 7, 8, 9 };
+    const gamma = [_]f32{ 1, 1, 1, 1, 1, 1, 1, 1, 1 };
+    const beta = [_]f32{ 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    var y_ln: [9]f32 = undefined;
+    layerNorm(&x_ln, &gamma, &beta, &y_ln, 1, 9, 1e-5);
+    var ln_mean: f32 = 0.0;
+    for (y_ln) |v| ln_mean += v;
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), ln_mean / 9.0, 1e-5);
+
+    var y_rms: [4]f32 = undefined;
+    rmsNorm(&[_]f32{ 3, 4, 0, 0 }, &[_]f32{ 1, 1, 1, 1 }, &y_rms, 1, 4, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.2), y_rms[0], 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.6), y_rms[1], 1e-4);
+
+    // Interleaved RoPE & NeoX split-half RoPE preserve vector L2 norm!
+    var rope_i = [_]f32{ 1, 2, 3, 4, 5, 6, 7, 8, -1, 0.5, 2.5, -3.5, 1.5, -0.5, 0.25, 4.0 };
+    var rope_n = rope_i;
+    var norm_before: f64 = 0.0;
+    for (rope_i) |v| norm_before += @as(f64, v) * @as(f64, v);
+    applyRoPE(&rope_i, 1, 1, 16, 16, 7, 10000.0);
+    applyRoPENeoX(&rope_n, 1, 1, 16, 16, 7, 10000.0);
+    var norm_i: f64 = 0.0;
+    var norm_n: f64 = 0.0;
+    for (rope_i, rope_n) |a_v, b_v| {
+        norm_i += @as(f64, a_v) * @as(f64, a_v);
+        norm_n += @as(f64, b_v) * @as(f64, b_v);
+    }
+    try std.testing.expectApproxEqAbs(norm_before, norm_i, 1e-3);
+    try std.testing.expectApproxEqAbs(norm_before, norm_n, 1e-3);
+
+    // Softmax & LogSoftmax consistency + all-(-inf) safety
+    var sm = [_]f32{ 1.0, 2.0, 3.0, -1.0, 0.5 };
+    var lsm = sm;
+    softmaxInplace(&sm);
+    logSoftmaxInplace(&lsm);
+    for (sm, lsm) |p, lp| try std.testing.expectApproxEqAbs(@log(p), lp, 1e-5);
+
+    var all_ninf = [_]f32{ -math.inf(f32), -math.inf(f32) };
+    softmaxInplace(&all_ninf);
+    try std.testing.expectEqual(@as(f32, 0.0), all_ninf[0]);
+
+    // Sinusoidal positional embeddings
+    var pos: [4 * 8]f32 = undefined;
+    fillSinusoidalPosEmbed(&pos, 4, 8);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), pos[0], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), pos[4], 1e-6);
 }
