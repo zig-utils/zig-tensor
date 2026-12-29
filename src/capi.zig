@@ -37,7 +37,7 @@ export fn zt_capabilities_v1(out: ?*Capabilities) Status {
     return .ok;
 }
 
-/// Detect container format: 0=unknown, 1=safetensors, 2=gguf, 3=ggml.
+/// Detect container format: 0=unknown, 1=safetensors, 2=gguf, 3=ggml, 4=npy.
 export fn zt_detect_format_v1(data: ?[*]const u8, len: usize) u32 {
     if (len == 0 or data == null) return 0;
     return switch (tensor.formats.ggml.detectFormat(data.?[0..len])) {
@@ -45,6 +45,7 @@ export fn zt_detect_format_v1(data: ?[*]const u8, len: usize) u32 {
         .safetensors => 1,
         .gguf => 2,
         .ggml => 3,
+        .npy => 4,
     };
 }
 

@@ -115,7 +115,7 @@ export const QuantType = {
   bf16: 30,
 } as const
 export type QuantTypeId = (typeof QuantType)[keyof typeof QuantType]
-export type ModelFormat = 'unknown' | 'safetensors' | 'gguf' | 'ggml'
+export type ModelFormat = 'unknown' | 'safetensors' | 'gguf' | 'ggml' | 'npy'
 
 export class TensorError extends Error {
   constructor(public readonly status: number) {
@@ -154,7 +154,7 @@ export function capabilities(): Capabilities {
 export function detectFormat(bytes: Uint8Array): ModelFormat {
   if (bytes.length === 0) return 'unknown'
   const code = lib.symbols.zt_detect_format_v1(ptr(bytes), bytes.length)
-  return (['unknown', 'safetensors', 'gguf', 'ggml'] as const)[code] ?? 'unknown'
+  return (['unknown', 'safetensors', 'gguf', 'ggml', 'npy'] as const)[code] ?? 'unknown'
 }
 
 export function sgemm(m: number, n: number, k: number, a: Float32Array, b: Float32Array, c = new Float32Array(m * n), alpha = 1, beta = 0): Float32Array {
