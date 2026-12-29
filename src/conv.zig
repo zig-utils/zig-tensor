@@ -44,12 +44,22 @@ pub fn foldWeightNorm(
     for (0..c_out) |o| {
         const v_row = weight_v[o * fan_in .. (o + 1) * fan_in];
         const dst_row = out_w[o * fan_in .. (o + 1) * fan_in];
-        var sq: f64 = 0.0;
-        for (v_row) |v| sq += @as(f64, v) * @as(f64, v);
+        var sq_v: @Vector(4, f64) = @splat(0.0);
+        var k: usize = 0;
+        while (k + 4 <= fan_in) : (k += 4) {
+            const vf: @Vector(4, f32) = v_row[k..][0..4].*;
+            const vd: @Vector(4, f64) = vf;
+            sq_v = @mulAdd(@Vector(4, f64), vd, vd, sq_v);
+        }
+        var sq: f64 = @reduce(.Add, sq_v);
+        while (k < fan_in) : (k += 1) {
+            const vd: f64 = v_row[k];
+            sq += vd * vd;
+        }
         const norm: f32 = @max(@as(f32, @floatCast(@sqrt(sq))), eps);
         const scale: f32 = weight_g[o] / norm;
         const scale_v: Vec = @splat(scale);
-        var k: usize = 0;
+        k = 0;
         while (k + VecLen <= fan_in) : (k += VecLen) {
             const vv: Vec = v_row[k..][0..VecLen].*;
             dst_row[k..][0..VecLen].* = vv * scale_v;
@@ -161,11 +171,29 @@ pub fn conv1d(
                         const row_idx = ic * kernel + k;
                         const dst = col_buf[row_idx * tile_t .. (row_idx + 1) * tile_t];
                         const k_off: isize = @as(isize, @intCast(k)) * dil_i - pad_i;
-                        const start_idx = @as(isize, @intCast(t0)) * stride_i + k_off;
-                        const end_idx = start_idx + @as(isize, @intCast(tile_t - 1)) * stride_i;
-                        if (params.stride == 1 and start_idx >= 0 and end_idx < len_in_i) {
-                            const s0: usize = @intCast(start_idx);
-                            @memcpy(dst, src_ch[s0 .. s0 + tile_t]);
+                        if (params.stride == 1) {
+                            const start_idx = @as(isize, @intCast(t0)) + k_off;
+                            const end_idx_excl = start_idx + @as(isize, @intCast(tile_t));
+                            const mid_start: usize = if (start_idx < 0)
+                                @min(tile_t, @as(usize, @intCast(-start_idx)))
+                            else
+                                0;
+                            const mid_end: usize = if (end_idx_excl > len_in_i)
+                                if (start_idx >= len_in_i) 0 else @min(tile_t, @as(usize, @intCast(len_in_i - start_idx)))
+                            else
+                                tile_t;
+                            for (0..mid_start) |dt| {
+                                dst[dt] = samplePadded(src_ch, start_idx + @as(isize, @intCast(dt)), params.pad_mode);
+                            }
+                            if (mid_end > mid_start) {
+                                const s0: usize = @intCast(start_idx + @as(isize, @intCast(mid_start)));
+                                const mid_len = mid_end - mid_start;
+                                @memcpy(dst[mid_start..mid_end], src_ch[s0 .. s0 + mid_len]);
+                            }
+                            const tail_start = @max(mid_start, mid_end);
+                            for (tail_start..tile_t) |dt| {
+                                dst[dt] = samplePadded(src_ch, start_idx + @as(isize, @intCast(dt)), params.pad_mode);
+                            }
                         } else {
                             for (0..tile_t) |dt| {
                                 const idx = @as(isize, @intCast(t0 + dt)) * stride_i + k_off;
@@ -316,16 +344,35 @@ pub fn convTranspose1d(
             tile_t,
         );
 
-        // Col2im scatter-add
+        // Col2im scatter-add (SIMD fast path for stride == 1)
         for (0..c_out) |oc| {
             const dst_ch = out[oc * len_out .. (oc + 1) * len_out];
             for (0..kernel) |k| {
                 const row = col_buf[(oc * kernel + k) * tile_t .. (oc * kernel + k + 1) * tile_t];
                 const k_off: isize = @as(isize, @intCast(k)) * dil_i - pad_i;
-                for (0..tile_t) |dt| {
-                    const out_idx = @as(isize, @intCast(t0 + dt)) * stride_i + k_off;
-                    if (out_idx >= 0 and out_idx < len_out_i) {
-                        dst_ch[@intCast(out_idx)] += row[dt];
+                if (stride == 1) {
+                    const start_idx = @as(isize, @intCast(t0)) + k_off;
+                    const end_idx_excl = start_idx + @as(isize, @intCast(tile_t));
+                    if (end_idx_excl <= 0 or start_idx >= len_out_i) continue;
+                    const dt_start: usize = if (start_idx < 0) @intCast(-start_idx) else 0;
+                    const dt_end: usize = if (end_idx_excl > len_out_i) @intCast(len_out_i - start_idx) else tile_t;
+                    const dst_start: usize = @intCast(start_idx + @as(isize, @intCast(dt_start)));
+                    const count = dt_end - dt_start;
+                    const d_slice = dst_ch[dst_start .. dst_start + count];
+                    const r_slice = row[dt_start..dt_end];
+                    var i: usize = 0;
+                    while (i + VecLen <= count) : (i += VecLen) {
+                        const dv: Vec = d_slice[i..][0..VecLen].*;
+                        const rv: Vec = r_slice[i..][0..VecLen].*;
+                        d_slice[i..][0..VecLen].* = dv + rv;
+                    }
+                    while (i < count) : (i += 1) d_slice[i] += r_slice[i];
+                } else {
+                    for (0..tile_t) |dt| {
+                        const out_idx = @as(isize, @intCast(t0 + dt)) * stride_i + k_off;
+                        if (out_idx >= 0 and out_idx < len_out_i) {
+                            dst_ch[@intCast(out_idx)] += row[dt];
+                        }
                     }
                 }
             }
@@ -367,11 +414,21 @@ pub fn wavenetGatedLayer(
         if (cond_broadcast) {
             for (0..2 * hidden) |ch| {
                 const cv = c[ch];
+                const cv_v: Vec = @splat(cv);
                 const row = h[ch * time .. (ch + 1) * time];
-                for (row) |*v| v.* += cv;
+                var i: usize = 0;
+                while (i + VecLen <= time) : (i += VecLen) {
+                    row[i..][0..VecLen].* = @as(Vec, row[i..][0..VecLen].*) + cv_v;
+                }
+                while (i < time) : (i += 1) row[i] += cv;
             }
         } else {
-            for (0..2 * hidden * time) |i| h[i] += c[i];
+            const total = 2 * hidden * time;
+            var i: usize = 0;
+            while (i + VecLen <= total) : (i += VecLen) {
+                h[i..][0..VecLen].* = @as(Vec, h[i..][0..VecLen].*) + @as(Vec, c[i..][0..VecLen].*);
+            }
+            while (i < total) : (i += 1) h[i] += c[i];
         }
     }
 
@@ -381,7 +438,7 @@ pub fn wavenetGatedLayer(
     const half = hidden * time;
     for (0..half) |i| {
         const t_val = math.tanh(h[i]);
-        const s_val = 1.0 / (1.0 + @exp(-h[half + i]));
+        const s_val = 1.0 / (1.0 + @exp(-math.clamp(h[half + i], -80.0, 80.0)));
         acts[i] = t_val * s_val;
     }
 
@@ -392,9 +449,18 @@ pub fn wavenetGatedLayer(
     try conv1d(allocator, acts, hidden, time, res_skip_w, res_skip_b, 1, .{}, rs, n_threads);
 
     if (is_last) {
-        for (0..half) |i| skip_accum[i] += rs[i];
+        var i: usize = 0;
+        while (i + VecLen <= half) : (i += VecLen) {
+            skip_accum[i..][0..VecLen].* = @as(Vec, skip_accum[i..][0..VecLen].*) + @as(Vec, rs[i..][0..VecLen].*);
+        }
+        while (i < half) : (i += 1) skip_accum[i] += rs[i];
     } else {
-        for (0..half) |i| {
+        var i: usize = 0;
+        while (i + VecLen <= half) : (i += VecLen) {
+            x_inout[i..][0..VecLen].* = @as(Vec, x_inout[i..][0..VecLen].*) + @as(Vec, rs[i..][0..VecLen].*);
+            skip_accum[i..][0..VecLen].* = @as(Vec, skip_accum[i..][0..VecLen].*) + @as(Vec, rs[half + i ..][0..VecLen].*);
+        }
+        while (i < half) : (i += 1) {
             x_inout[i] += rs[i];
             skip_accum[i] += rs[half + i];
         }
@@ -443,4 +509,47 @@ test "convTranspose1d exact upsampling matches analytical values" {
     try std.testing.expectApproxEqAbs(@as(f32, 9.0), out[1], 1e-5);
     try std.testing.expectApproxEqAbs(@as(f32, 14.0), out[2], 1e-5);
     try std.testing.expectApproxEqAbs(@as(f32, 9.0), out[3], 1e-5);
+}
+
+test "conv1d grouped, replicate padding, and padded stride-1 interior memcpy match reference" {
+    const a = std.testing.allocator;
+    // Depthwise grouped conv1d: c_in=2, c_out=2, groups=2, kernel=3, pad=1, replicate
+    const input = [_]f32{ 1, 2, 3, 4, 10, 20, 30, 40 }; // [2, 4]
+    const w_data = [_]f32{ 1, 0, -1, 0.5, 0.5, 0.0 }; // [2, 3]
+    var w = try WeightMatrix.fromF32(a, 2, 3, &w_data);
+    defer w.deinit(a);
+    var out: [8]f32 = undefined;
+    try conv1d(a, &input, 2, 4, &w, null, 3, .{ .padding = 1, .groups = 2, .pad_mode = .replicate }, &out, 1);
+    // ch0 t=0: rep(-1)=1, x(0)=1, x(1)=2 => 1*1 + 0*1 - 1*2 = -1
+    try std.testing.expectApproxEqAbs(@as(f32, -1.0), out[0], 1e-5);
+    // ch0 t=3: x(2)=3, x(3)=4, rep(4)=4 => 3 - 4 = -1
+    try std.testing.expectApproxEqAbs(@as(f32, -1.0), out[3], 1e-5);
+    // ch1 t=0: 0.5*10 + 0.5*10 = 10
+    try std.testing.expectApproxEqAbs(@as(f32, 10.0), out[4], 1e-5);
+    // ch1 t=2: 0.5*20 + 0.5*30 = 25
+    try std.testing.expectApproxEqAbs(@as(f32, 25.0), out[6], 1e-5);
+}
+
+test "wavenetGatedLayer updates residual and skip accumulators" {
+    const a = std.testing.allocator;
+    var x = [_]f32{ 1.0, 2.0, 3.0, 4.0, -1.0, 0.5, 1.5, -0.5 }; // [hidden=2, T=4]
+    var skip: [8]f32 = @splat(0.0);
+    const cond = [_]f32{ 0.1, -0.1, 0.2, -0.2 }; // [2*hidden=4] broadcast
+    const in_w_data = [_]f32{ 0.2, 0.1, -0.1, 0.3, 0.1, 0.2, 0.2, -0.1, 0.3, -0.2, 0.1, 0.1, -0.1, 0.2, 0.3, 0.0, 0.1, 0.1, -0.2, 0.2, 0.2, 0.1, 0.0, -0.1 }; // [4, 2*3]
+    var in_w = try WeightMatrix.fromF32(a, 4, 6, &in_w_data);
+    defer in_w.deinit(a);
+    const rs_w_data = [_]f32{ 0.5, -0.2, 0.1, 0.4, -0.3, 0.6, 0.2, 0.3 }; // [4, 2*1]
+    var rs_w = try WeightMatrix.fromF32(a, 4, 2, &rs_w_data);
+    defer rs_w.deinit(a);
+
+    const orig_x = x;
+    try wavenetGatedLayer(a, &x, &cond, true, 2, 4, &in_w, null, 3, 1, &rs_w, null, false, &skip, 1);
+    var changed = false;
+    var skip_nonzero = false;
+    for (0..8) |i| {
+        try std.testing.expect(math.isFinite(x[i]) and math.isFinite(skip[i]));
+        if (@abs(x[i] - orig_x[i]) > 1e-6) changed = true;
+        if (@abs(skip[i]) > 1e-6) skip_nonzero = true;
+    }
+    try std.testing.expect(changed and skip_nonzero);
 }
