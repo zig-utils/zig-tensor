@@ -14,6 +14,55 @@ pub const Variant = enum {
     aarch64_dotprod,
 };
 
+pub const Features = struct {
+    avx2: bool = false,
+    fma: bool = false,
+    avx512f: bool = false,
+    sha: bool = false,
+    neon: bool = false,
+    dotprod: bool = false,
+    fp16: bool = false,
+    bf16: bool = false,
+    i8mm: bool = false,
+    crypto: bool = false,
+};
+
+/// Detailed runtime CPU ISA feature flags.
+pub fn detectFeatures() Features {
+    var f = Features{};
+    switch (builtin.cpu.arch) {
+        .x86_64 => {
+            const leaf1 = cpuid(1, 0);
+            const ecx1 = leaf1[2];
+            const has_avx = (ecx1 >> 28) & 1 == 1;
+            f.fma = has_avx and ((ecx1 >> 12) & 1 == 1);
+            const leaf7 = cpuid(7, 0);
+            const ebx7 = leaf7[1];
+            f.avx2 = has_avx and ((ebx7 >> 5) & 1 == 1);
+            f.avx512f = has_avx and ((ebx7 >> 16) & 1 == 1);
+            f.sha = (ebx7 >> 29) & 1 == 1;
+        },
+        .aarch64 => {
+            f.neon = true;
+            f.crypto = aarch64HasSha2();
+            f.dotprod = aarch64HasDotprod();
+            f.fp16 = std.Target.aarch64.featureSetHas(builtin.cpu.features, .fullfp16) or
+                (builtin.os.tag == .macos);
+            f.bf16 = std.Target.aarch64.featureSetHas(builtin.cpu.features, .bf16);
+            f.i8mm = std.Target.aarch64.featureSetHas(builtin.cpu.features, .i8mm);
+        },
+        else => {},
+    }
+    return f;
+}
+
+/// Recommended worker thread count for compute kernels (clamped to `[1, max_workers]`).
+pub fn optimalThreads(max_workers: usize) usize {
+    const cap = @max(max_workers, 1);
+    const n = std.Thread.getCpuCount() catch return 1;
+    return @min(@max(n, 1), cap);
+}
+
 /// The best variant the running CPU supports.
 pub fn detect() Variant {
     return switch (builtin.cpu.arch) {
@@ -93,4 +142,8 @@ test detect {
     if (builtin.cpu.arch == .x86_64 and std.Target.x86.featureSetHas(builtin.cpu.features, .avx2)) {
         try std.testing.expect(variant == .x86_64_v3 or variant == .x86_64_v3_sha);
     }
+    const feats = detectFeatures();
+    if (builtin.cpu.arch == .aarch64) try std.testing.expect(feats.neon);
+    const nt = optimalThreads(8);
+    try std.testing.expect(nt >= 1 and nt <= 8);
 }
