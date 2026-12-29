@@ -13,6 +13,9 @@ const tensor_mod = @import("Tensor.zig");
 
 pub const WeightMatrix = tensor_mod.WeightMatrix;
 
+const VecLen: usize = if (builtin.cpu.arch == .x86_64) 8 else 4;
+const Vec = @Vector(VecLen, f32);
+
 pub const LstmLayer = struct {
     input_size: usize,
     hidden_size: usize,
@@ -65,8 +68,38 @@ pub const GruLayer = struct {
     }
 };
 
+pub const BiGruLayer = struct {
+    fwd: GruLayer,
+    rev: GruLayer,
+
+    pub fn deinit(self: *BiGruLayer, allocator: std.mem.Allocator) void {
+        self.fwd.deinit(allocator);
+        self.rev.deinit(allocator);
+    }
+};
+
 inline fn sigmoid(x: f32) f32 {
     return 1.0 / (1.0 + @exp(-math.clamp(x, -80.0, 80.0)));
+}
+
+inline fn sigmoidVec(x: Vec) Vec {
+    const lo: Vec = @splat(-80.0);
+    const hi: Vec = @splat(80.0);
+    const one: Vec = @splat(1.0);
+    const clamped = @min(hi, @max(lo, x));
+    return one / (one + @exp(-clamped));
+}
+
+inline fn tanhVec(x: Vec) Vec {
+    const one: Vec = @splat(1.0);
+    const neg_one: Vec = @splat(-1.0);
+    const zero: Vec = @splat(0.0);
+    const neg_two: Vec = @splat(-2.0);
+    const max_ax: Vec = @splat(20.0);
+    const ax = @min(max_ax, @abs(x));
+    const e = @exp(neg_two * ax);
+    const mag = (one - e) / (one + e);
+    return @select(f32, x < zero, neg_one * mag, mag);
 }
 
 /// Unidirectional LSTM forward pass.
@@ -90,19 +123,27 @@ pub fn lstmForward(
     std.debug.assert(input.len >= seq_len * layer.input_size);
     std.debug.assert(out_stride >= out_col_offset + H);
 
-    // Precompute all timesteps' input projection X @ W_ih^T + b_ih
+    // Precompute all timesteps' input projection X @ W_ih^T + (b_ih + b_hh) in ONE pass!
     const x_proj = try allocator.alloc(f32, seq_len * g4);
     defer allocator.free(x_proj);
-    const b_ih_opt: ?[]const f32 = if (layer.b_ih.len == g4) layer.b_ih else null;
-    gemm.linearForward(seq_len, &layer.w_ih, input[0 .. seq_len * layer.input_size], b_ih_opt, x_proj, n_threads);
-
-    // Add b_hh into x_proj up front so recurrence only needs W_hh @ h_{t-1}
-    if (layer.b_hh.len == g4) {
-        for (0..seq_len) |t| {
-            const row = x_proj[t * g4 .. (t + 1) * g4];
-            for (0..g4) |j| row[j] += layer.b_hh[j];
+    var combined_bias: ?[]f32 = null;
+    defer if (combined_bias) |cb| allocator.free(cb);
+    const fused_bias: ?[]const f32 = if (layer.b_ih.len == g4 and layer.b_hh.len == g4) blk: {
+        const cb = try allocator.alloc(f32, g4);
+        combined_bias = cb;
+        var j: usize = 0;
+        while (j + VecLen <= g4) : (j += VecLen) {
+            cb[j..][0..VecLen].* = @as(Vec, layer.b_ih[j..][0..VecLen].*) + @as(Vec, layer.b_hh[j..][0..VecLen].*);
         }
-    }
+        while (j < g4) : (j += 1) cb[j] = layer.b_ih[j] + layer.b_hh[j];
+        break :blk cb;
+    } else if (layer.b_ih.len == g4)
+        layer.b_ih
+    else if (layer.b_hh.len == g4)
+        layer.b_hh
+    else
+        null;
+    gemm.linearForward(seq_len, &layer.w_ih, input[0 .. seq_len * layer.input_size], fused_bias, x_proj, n_threads);
 
     const h_state = try allocator.alloc(f32, H);
     defer allocator.free(h_state);
@@ -121,7 +162,18 @@ pub fn lstmForward(
 
         if (step > 0) {
             gemm.linearForward(1, &layer.w_hh, h_state, null, h_proj, 1);
-            for (0..H) |j| {
+            var j: usize = 0;
+            while (j + VecLen <= H) : (j += VecLen) {
+                const ig = sigmoidVec(@as(Vec, gx[j..][0..VecLen].*) + @as(Vec, h_proj[j..][0..VecLen].*));
+                const fg = sigmoidVec(@as(Vec, gx[H + j ..][0..VecLen].*) + @as(Vec, h_proj[H + j ..][0..VecLen].*));
+                const gg = tanhVec(@as(Vec, gx[2 * H + j ..][0..VecLen].*) + @as(Vec, h_proj[2 * H + j ..][0..VecLen].*));
+                const og = sigmoidVec(@as(Vec, gx[3 * H + j ..][0..VecLen].*) + @as(Vec, h_proj[3 * H + j ..][0..VecLen].*));
+                const c_old: Vec = c_state[j..][0..VecLen].*;
+                const c_new = @mulAdd(Vec, fg, c_old, ig * gg);
+                c_state[j..][0..VecLen].* = c_new;
+                h_state[j..][0..VecLen].* = og * tanhVec(c_new);
+            }
+            while (j < H) : (j += 1) {
                 const ig = sigmoid(gx[j] + h_proj[j]);
                 const fg = sigmoid(gx[H + j] + h_proj[H + j]);
                 const gg = math.tanh(gx[2 * H + j] + h_proj[2 * H + j]);
@@ -131,7 +183,16 @@ pub fn lstmForward(
                 h_state[j] = og * math.tanh(c_new);
             }
         } else {
-            for (0..H) |j| {
+            var j: usize = 0;
+            while (j + VecLen <= H) : (j += VecLen) {
+                const ig = sigmoidVec(gx[j..][0..VecLen].*);
+                const gg = tanhVec(gx[2 * H + j ..][0..VecLen].*);
+                const og = sigmoidVec(gx[3 * H + j ..][0..VecLen].*);
+                const c_new = ig * gg;
+                c_state[j..][0..VecLen].* = c_new;
+                h_state[j..][0..VecLen].* = og * tanhVec(c_new);
+            }
+            while (j < H) : (j += 1) {
                 const ig = sigmoid(gx[j]);
                 const gg = math.tanh(gx[2 * H + j]);
                 const og = sigmoid(gx[3 * H + j]);
@@ -195,12 +256,27 @@ pub fn gruForward(
     defer allocator.free(h_proj);
     const b_hh_opt: ?[]const f32 = if (layer.b_hh.len == g3) layer.b_hh else null;
 
+    const one_v: Vec = @splat(1.0);
     for (0..seq_len) |step| {
         const t = if (reverse) (seq_len - 1 - step) else step;
         const gx = x_proj[t * g3 .. (t + 1) * g3];
-        gemm.linearForward(1, &layer.w_hh, h_state, b_hh_opt, h_proj, 1);
+        if (step > 0) {
+            gemm.linearForward(1, &layer.w_hh, h_state, b_hh_opt, h_proj, 1);
+        } else if (b_hh_opt) |bhh| {
+            @memcpy(h_proj, bhh);
+        } else {
+            @memset(h_proj, 0.0);
+        }
 
-        for (0..H) |j| {
+        var j: usize = 0;
+        while (j + VecLen <= H) : (j += VecLen) {
+            const r = sigmoidVec(@as(Vec, gx[j..][0..VecLen].*) + @as(Vec, h_proj[j..][0..VecLen].*));
+            const z = sigmoidVec(@as(Vec, gx[H + j ..][0..VecLen].*) + @as(Vec, h_proj[H + j ..][0..VecLen].*));
+            const n = tanhVec(@mulAdd(Vec, r, h_proj[2 * H + j ..][0..VecLen].*, gx[2 * H + j ..][0..VecLen].*));
+            const h_old: Vec = h_state[j..][0..VecLen].*;
+            h_state[j..][0..VecLen].* = @mulAdd(Vec, one_v - z, n, z * h_old);
+        }
+        while (j < H) : (j += 1) {
             const r = sigmoid(gx[j] + h_proj[j]);
             const z = sigmoid(gx[H + j] + h_proj[H + j]);
             const n = math.tanh(gx[2 * H + j] + r * h_proj[2 * H + j]);
@@ -210,6 +286,22 @@ pub fn gruForward(
         const dst = out[t * out_stride + out_col_offset .. t * out_stride + out_col_offset + H];
         @memcpy(dst, h_state);
     }
+}
+
+/// Bidirectional GRU forward pass: `[seq_len, I] -> [seq_len, 2 * H]` (`[h_fwd, h_rev]` concatenated).
+pub fn bigruForward(
+    allocator: std.mem.Allocator,
+    layer: *const BiGruLayer,
+    input: []const f32,
+    seq_len: usize,
+    out: []f32,
+    n_threads: usize,
+) !void {
+    const H = layer.fwd.hidden_size;
+    std.debug.assert(layer.rev.hidden_size == H);
+    std.debug.assert(out.len >= seq_len * 2 * H);
+    try gruForward(allocator, &layer.fwd, input, seq_len, false, out, 2 * H, 0, n_threads);
+    try gruForward(allocator, &layer.rev, input, seq_len, true, out, 2 * H, H, n_threads);
 }
 
 test "BiLSTM forward produces expected dimensions and matches manual step" {
@@ -248,4 +340,59 @@ test "BiLSTM forward produces expected dimensions and matches manual step" {
     const h0 = 0.5 * math.tanh(c0);
     try std.testing.expectApproxEqAbs(h0, out[0], 1e-5);
     try std.testing.expect(math.isFinite(out[1]) and math.isFinite(out[2]) and math.isFinite(out[3]));
+}
+
+test "GRU and BiGRU forward match analytical recurrence and exercise SIMD path" {
+    const a = std.testing.allocator;
+    // H=8 exercises SIMD gate path on both 4-wide NEON and 8-wide AVX2.
+    const H: usize = 8;
+    const I: usize = 4;
+    var w_ih_vals: [3 * H * I]f32 = undefined;
+    var w_hh_vals: [3 * H * H]f32 = undefined;
+    var b_ih_vals: [3 * H]f32 = undefined;
+    var b_hh_vals: [3 * H]f32 = undefined;
+    for (&w_ih_vals, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast(i % 7)) - 3)) * 0.1;
+    for (&w_hh_vals, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast(i % 5)) - 2)) * 0.05;
+    for (&b_ih_vals, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i % 3)) * 0.05;
+    for (&b_hh_vals, 0..) |*v, i| v.* = -@as(f32, @floatFromInt(i % 4)) * 0.02;
+
+    var bi = BiGruLayer{
+        .fwd = .{
+            .input_size = I,
+            .hidden_size = H,
+            .w_ih = try WeightMatrix.fromF32(a, 3 * H, I, &w_ih_vals),
+            .w_hh = try WeightMatrix.fromF32(a, 3 * H, H, &w_hh_vals),
+            .b_ih = try a.dupe(f32, &b_ih_vals),
+            .b_hh = try a.dupe(f32, &b_hh_vals),
+        },
+        .rev = .{
+            .input_size = I,
+            .hidden_size = H,
+            .w_ih = try WeightMatrix.fromF32(a, 3 * H, I, &w_ih_vals),
+            .w_hh = try WeightMatrix.fromF32(a, 3 * H, H, &w_hh_vals),
+            .b_ih = try a.dupe(f32, &b_ih_vals),
+            .b_hh = try a.dupe(f32, &b_hh_vals),
+        },
+    };
+    defer bi.deinit(a);
+
+    const x = [_]f32{ 0.5, -0.3, 0.8, 0.1, -0.2, 0.4, -0.6, 0.9 }; // [seq_len=2, I=4]
+    var out: [2 * 2 * H]f32 = undefined;
+    try bigruForward(a, &bi, &x, 2, &out, 1);
+
+    // Manually verify step 0 forward lane j=0: h_prev = 0 -> h_proj = b_hh
+    var gx_r: f32 = b_ih_vals[0];
+    var gx_z: f32 = b_ih_vals[H];
+    var gx_n: f32 = b_ih_vals[2 * H];
+    for (0..I) |k| {
+        gx_r += x[k] * w_ih_vals[k];
+        gx_z += x[k] * w_ih_vals[H * I + k];
+        gx_n += x[k] * w_ih_vals[2 * H * I + k];
+    }
+    const r0 = sigmoid(gx_r + b_hh_vals[0]);
+    const z0 = sigmoid(gx_z + b_hh_vals[H]);
+    const n0 = math.tanh(gx_n + r0 * b_hh_vals[2 * H]);
+    const h0_expected = (1.0 - z0) * n0;
+    try std.testing.expectApproxEqAbs(h0_expected, out[0], 1e-5);
+    for (out) |v| try std.testing.expect(math.isFinite(v));
 }
