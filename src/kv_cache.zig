@@ -1,6 +1,14 @@
 //! Preallocated Cross-Attention & Self-Attention KV-Caches for O(1)-per-step Whisper/Moonshine
 //! autoregressive decoding, with beam-fork cloning and speculative-decoding rollback!
 const std = @import("std");
+const builtin = @import("builtin");
+
+const VecLen: usize = if (builtin.cpu.arch == .x86_64) 8 else 4;
+
+fn checkedTotal(n_layers: usize, cap: usize, d_model: usize) !usize {
+    const lc = std.math.mul(usize, n_layers, cap) catch return error.Overflow;
+    return std.math.mul(usize, lc, d_model) catch return error.Overflow;
+}
 
 /// Precomputed encoder cross-attention Keys and Values for all decoder layers.
 /// Computed ONCE per audio chunk, reused across all decode steps and all beams.
@@ -14,7 +22,7 @@ pub const CrossKVCache = struct {
     v: []f32,
 
     pub fn init(allocator: std.mem.Allocator, n_layers: usize, max_enc_len: usize, d_model: usize) !CrossKVCache {
-        const total = n_layers * max_enc_len * d_model;
+        const total = try checkedTotal(n_layers, max_enc_len, d_model);
         const k = try allocator.alloc(f32, total);
         errdefer allocator.free(k);
         const v = try allocator.alloc(f32, total);
@@ -75,7 +83,7 @@ pub const SelfKVCache = struct {
     v: []f32,
 
     pub fn init(allocator: std.mem.Allocator, n_layers: usize, max_ctx: usize, d_model: usize) !SelfKVCache {
-        const total = n_layers * max_ctx * d_model;
+        const total = try checkedTotal(n_layers, max_ctx, d_model);
         const k = try allocator.alloc(f32, total);
         errdefer allocator.free(k);
         const v = try allocator.alloc(f32, total);
@@ -115,6 +123,30 @@ pub const SelfKVCache = struct {
     /// Instant O(1) rollback for speculative decoding draft rejection!
     pub fn truncate(self: *SelfKVCache, new_len: usize) void {
         self.len = @min(self.len, new_len);
+    }
+
+    /// Evict the oldest `drop_count` positions from the front of the cache across all layers,
+    /// shifting `[drop_count..len)` left to `[0..len - drop_count)` for sliding-window streaming.
+    pub fn shiftLeft(self: *SelfKVCache, drop_count: usize) void {
+        if (drop_count == 0) return;
+        if (drop_count >= self.len) {
+            self.len = 0;
+            return;
+        }
+        const keep = self.len - drop_count;
+        const keep_elems = keep * self.d_model;
+        const drop_elems = drop_count * self.d_model;
+        const stride = self.max_ctx * self.d_model;
+        for (0..self.n_layers) |l| {
+            const base = l * stride;
+            std.mem.copyForwards(f32, self.k[base .. base + keep_elems], self.k[base + drop_elems .. base + drop_elems + keep_elems]);
+            std.mem.copyForwards(f32, self.v[base .. base + keep_elems], self.v[base + drop_elems .. base + drop_elems + keep_elems]);
+        }
+        self.len = keep;
+    }
+
+    pub fn memoryBytes(self: *const SelfKVCache) usize {
+        return (self.k.len + self.v.len) * @sizeOf(f32);
     }
 
     /// Copy active prefix `[0..src.len)` into `self` for beam search branching.
@@ -161,6 +193,146 @@ pub const SelfKVCache = struct {
     }
 };
 
+fn convertF32ToF16(src: []const f32, dst: []f16) void {
+    std.debug.assert(src.len == dst.len);
+    var i: usize = 0;
+    while (i + VecLen <= src.len) : (i += VecLen) {
+        const vf: @Vector(VecLen, f32) = src[i..][0..VecLen].*;
+        const vh: @Vector(VecLen, f16) = @floatCast(vf);
+        dst[i..][0..VecLen].* = vh;
+    }
+    while (i < src.len) : (i += 1) dst[i] = @floatCast(src[i]);
+}
+
+fn convertF16ToF32(src: []const f16, dst: []f32) void {
+    std.debug.assert(src.len == dst.len);
+    var i: usize = 0;
+    while (i + VecLen <= src.len) : (i += VecLen) {
+        const vh: @Vector(VecLen, f16) = src[i..][0..VecLen].*;
+        const vf: @Vector(VecLen, f32) = @floatCast(vh);
+        dst[i..][0..VecLen].* = vf;
+    }
+    while (i < src.len) : (i += 1) dst[i] = @floatCast(src[i]);
+}
+
+/// Memory-efficient FP16 decoder self-attention KV-cache (2x lower RAM & bandwidth than `SelfKVCache`).
+/// Layout: `[layer][pos][d_model]`
+pub const SelfKVCacheF16 = struct {
+    n_layers: usize,
+    max_ctx: usize,
+    d_model: usize,
+    len: usize = 0,
+    k: []f16,
+    v: []f16,
+
+    pub fn init(allocator: std.mem.Allocator, n_layers: usize, max_ctx: usize, d_model: usize) !SelfKVCacheF16 {
+        const total = try checkedTotal(n_layers, max_ctx, d_model);
+        const k = try allocator.alloc(f16, total);
+        errdefer allocator.free(k);
+        const v = try allocator.alloc(f16, total);
+        return .{
+            .n_layers = n_layers,
+            .max_ctx = max_ctx,
+            .d_model = d_model,
+            .k = k,
+            .v = v,
+        };
+    }
+
+    pub fn deinit(self: *SelfKVCacheF16, allocator: std.mem.Allocator) void {
+        allocator.free(self.k);
+        allocator.free(self.v);
+        self.* = undefined;
+    }
+
+    pub fn reset(self: *SelfKVCacheF16) void {
+        self.len = 0;
+    }
+
+    pub fn remaining(self: *const SelfKVCacheF16) usize {
+        return self.max_ctx - @min(self.len, self.max_ctx);
+    }
+
+    pub fn isFull(self: *const SelfKVCacheF16) bool {
+        return self.len >= self.max_ctx;
+    }
+
+    pub fn advance(self: *SelfKVCacheF16, count: usize) !void {
+        if (count > self.remaining()) return error.CapacityExceeded;
+        self.len += count;
+    }
+
+    pub fn truncate(self: *SelfKVCacheF16, new_len: usize) void {
+        self.len = @min(self.len, new_len);
+    }
+
+    pub fn shiftLeft(self: *SelfKVCacheF16, drop_count: usize) void {
+        if (drop_count == 0) return;
+        if (drop_count >= self.len) {
+            self.len = 0;
+            return;
+        }
+        const keep = self.len - drop_count;
+        const keep_elems = keep * self.d_model;
+        const drop_elems = drop_count * self.d_model;
+        const stride = self.max_ctx * self.d_model;
+        for (0..self.n_layers) |l| {
+            const base = l * stride;
+            std.mem.copyForwards(f16, self.k[base .. base + keep_elems], self.k[base + drop_elems .. base + drop_elems + keep_elems]);
+            std.mem.copyForwards(f16, self.v[base .. base + keep_elems], self.v[base + drop_elems .. base + drop_elems + keep_elems]);
+        }
+        self.len = keep;
+    }
+
+    pub fn copyPrefixFrom(self: *SelfKVCacheF16, src: *const SelfKVCacheF16) void {
+        std.debug.assert(self.n_layers == src.n_layers and self.d_model == src.d_model and src.len <= self.max_ctx);
+        const active_elems = src.len * self.d_model;
+        const dst_stride = self.max_ctx * self.d_model;
+        const src_stride = src.max_ctx * src.d_model;
+        for (0..self.n_layers) |l| {
+            @memcpy(self.k[l * dst_stride .. l * dst_stride + active_elems], src.k[l * src_stride .. l * src_stride + active_elems]);
+            @memcpy(self.v[l * dst_stride .. l * dst_stride + active_elems], src.v[l * src_stride .. l * src_stride + active_elems]);
+        }
+        self.len = src.len;
+    }
+
+    pub fn memoryBytes(self: *const SelfKVCacheF16) usize {
+        return (self.k.len + self.v.len) * @sizeOf(f16);
+    }
+
+    pub fn slotK(self: *SelfKVCacheF16, layer: usize, pos: usize) []f16 {
+        const off = (layer * self.max_ctx + pos) * self.d_model;
+        return self.k[off .. off + self.d_model];
+    }
+
+    pub fn slotV(self: *SelfKVCacheF16, layer: usize, pos: usize) []f16 {
+        const off = (layer * self.max_ctx + pos) * self.d_model;
+        return self.v[off .. off + self.d_model];
+    }
+
+    pub fn layerKPrefix(self: *const SelfKVCacheF16, layer: usize, seq_len: usize) []const f16 {
+        const base = layer * self.max_ctx * self.d_model;
+        return self.k[base .. base + seq_len * self.d_model];
+    }
+
+    pub fn layerVPrefix(self: *const SelfKVCacheF16, layer: usize, seq_len: usize) []const f16 {
+        const base = layer * self.max_ctx * self.d_model;
+        return self.v[base .. base + seq_len * self.d_model];
+    }
+
+    /// Quantize and write one FP32 K/V step `[d_model]` into FP16 storage using SIMD.
+    pub fn writeStepF32(self: *SelfKVCacheF16, layer: usize, pos: usize, k_f32: []const f32, v_f32: []const f32) void {
+        convertF32ToF16(k_f32, self.slotK(layer, pos));
+        convertF32ToF16(v_f32, self.slotV(layer, pos));
+    }
+
+    /// Dequantize prefix `[0..seq_len)` of `layer` from FP16 into caller FP32 scratch `[seq_len * d_model]`.
+    pub fn readPrefixF32(self: *const SelfKVCacheF16, layer: usize, seq_len: usize, k_out: []f32, v_out: []f32) void {
+        convertF16ToF32(self.layerKPrefix(layer, seq_len), k_out[0 .. seq_len * self.d_model]);
+        convertF16ToF32(self.layerVPrefix(layer, seq_len), v_out[0 .. seq_len * self.d_model]);
+    }
+};
+
 test "SelfKVCache copyPrefixFrom and truncate" {
     const a = std.testing.allocator;
     var c1 = try SelfKVCache.init(a, 2, 16, 4);
@@ -192,4 +364,71 @@ test "SelfKVCache copyPrefixFrom and truncate" {
     try std.testing.expectError(error.CapacityExceeded, cross.setEncLen(9));
     cross.reset();
     try std.testing.expectEqual(@as(usize, 0), cross.enc_len);
+}
+
+test "SelfKVCache shiftLeft and SelfKVCacheF16 round-trip" {
+    const a = std.testing.allocator;
+    var c = try SelfKVCache.init(a, 2, 8, 5);
+    defer c.deinit(a);
+
+    for (0..5) |pos| {
+        for (0..2) |l| {
+            for (0..5) |d| {
+                c.slotK(l, pos)[d] = @as(f32, @floatFromInt(l * 100 + pos * 10 + d));
+                c.slotV(l, pos)[d] = -@as(f32, @floatFromInt(l * 100 + pos * 10 + d));
+            }
+        }
+    }
+    try c.advance(5);
+    c.shiftLeft(2);
+    try std.testing.expectEqual(@as(usize, 3), c.len);
+    for (0..3) |pos| {
+        for (0..2) |l| {
+            for (0..5) |d| {
+                const want = @as(f32, @floatFromInt(l * 100 + (pos + 2) * 10 + d));
+                try std.testing.expectEqual(want, c.slotK(l, pos)[d]);
+                try std.testing.expectEqual(-want, c.slotV(l, pos)[d]);
+            }
+        }
+    }
+    c.shiftLeft(10);
+    try std.testing.expectEqual(@as(usize, 0), c.len);
+
+    // FP16 KV-cache uses exactly half the bytes and round-trips SIMD f32 <-> f16
+    var f16c = try SelfKVCacheF16.init(a, 2, 8, 9);
+    defer f16c.deinit(a);
+    try std.testing.expectEqual(@as(usize, 2 * 8 * 9 * 2 * @sizeOf(f16)), f16c.memoryBytes());
+
+    const k0 = [_]f32{ 0.5, -1.25, 2.0, 0.125, -0.75, 3.5, 0.0, 1.0, -4.0 };
+    const v0 = [_]f32{ -0.5, 1.25, -2.0, -0.125, 0.75, -3.5, 0.25, -1.0, 4.0 };
+    const k1 = [_]f32{ 1.5, 2.5, -0.5, 0.25, 0.5, -1.5, 2.25, -3.0, 0.75 };
+    const v1 = [_]f32{ -1.5, -2.5, 0.5, -0.25, -0.5, 1.5, -2.25, 3.0, -0.75 };
+    f16c.writeStepF32(1, 0, &k0, &v0);
+    f16c.writeStepF32(1, 1, &k1, &v1);
+    try f16c.advance(2);
+
+    var f16_copy = try SelfKVCacheF16.init(a, 2, 8, 9);
+    defer f16_copy.deinit(a);
+    f16_copy.copyPrefixFrom(&f16c);
+    try std.testing.expectEqual(@as(usize, 2), f16_copy.len);
+
+    var k_out: [18]f32 = undefined;
+    var v_out: [18]f32 = undefined;
+    f16_copy.readPrefixF32(1, 2, &k_out, &v_out);
+    for (0..9) |i| {
+        try std.testing.expectApproxEqAbs(k0[i], k_out[i], 1e-3);
+        try std.testing.expectApproxEqAbs(v0[i], v_out[i], 1e-3);
+        try std.testing.expectApproxEqAbs(k1[i], k_out[9 + i], 1e-3);
+        try std.testing.expectApproxEqAbs(v1[i], v_out[9 + i], 1e-3);
+    }
+
+    f16_copy.shiftLeft(1);
+    try std.testing.expectEqual(@as(usize, 1), f16_copy.len);
+    f16_copy.readPrefixF32(1, 1, k_out[0..9], v_out[0..9]);
+    for (0..9) |i| {
+        try std.testing.expectApproxEqAbs(k1[i], k_out[i], 1e-3);
+        try std.testing.expectApproxEqAbs(v1[i], v_out[i], 1e-3);
+    }
+
+    try std.testing.expectError(error.Overflow, SelfKVCacheF16.init(a, std.math.maxInt(usize), 2, 2));
 }
