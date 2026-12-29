@@ -18,11 +18,18 @@ pub fn main(init: std.process.Init) !void {
     }
 
     if (std.mem.eql(u8, cmd, "info") or std.mem.eql(u8, cmd, "version")) {
+        const feats = tensor.cpu.detectFeatures();
         try out.print("zig-tensor {f}\n", .{tensor.version});
         try out.print("cpu: {s}\n", .{@tagName(tensor.cpu.detect())});
+        try out.print("features: avx2={} fma={} neon={} dotprod={} fp16={} bf16={} i8mm={}\n", .{
+            feats.avx2, feats.fma, feats.neon, feats.dotprod, feats.fp16, feats.bf16, feats.i8mm,
+        });
         try out.print("accelerate: {}\n", .{tensor.use_accelerate});
         try out.print("metal: {}\n", .{tensor.use_metal});
-        try out.print("max_workers: {d}\n", .{tensor.thread_pool.MaxWorkers});
+        try out.print("max_workers: {d} (optimal: {d})\n", .{
+            tensor.thread_pool.MaxWorkers,
+            tensor.cpu.optimalThreads(tensor.thread_pool.MaxWorkers),
+        });
         try out.flush();
         return;
     }
@@ -121,7 +128,7 @@ pub fn main(init: std.process.Init) !void {
             if ((std.mem.eql(u8, args[ai], "--type") or std.mem.eql(u8, args[ai], "-t")) and ai + 1 < args.len) {
                 ai += 1;
                 target_qtype = parseQuantArg(args[ai]) catch {
-                    try out.print("unsupported --type '{s}' (use q8_0, q5_1, q5_0, q4_1, q4_0, f16, bf16, f32)\n", .{args[ai]});
+                    try out.print("unsupported --type '{s}' (use q8_0, q6_k, q5_1, q5_0, q4_k, q4_1, q4_0, f16, bf16, f32)\n", .{args[ai]});
                     try out.flush();
                     return error.UnsupportedQuantType;
                 };
@@ -258,6 +265,62 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
+    if (std.mem.eql(u8, cmd, "diff") and args.len >= 4) {
+        const path_a = args[2];
+        const path_b = args[3];
+        const bytes_a = try readModelFile(io, arena, path_a);
+        const bytes_b = try readModelFile(io, arena, path_b);
+        var map_a = try loadTensorMap(arena, bytes_a);
+        defer map_a.deinit();
+        var map_b = try loadTensorMap(arena, bytes_b);
+        defer map_b.deinit();
+
+        var matched: usize = 0;
+        var missing_b: usize = 0;
+        var mismatched_len: usize = 0;
+        var global_max_err: f32 = 0.0;
+        var worst_cos: f32 = 1.0;
+        var worst_name: []const u8 = "";
+        var rmse_sum: f64 = 0.0;
+
+        var it = map_a.iterator();
+        while (it.next()) |kv| {
+            const name = kv.key_ptr.*;
+            const va = kv.value_ptr.*;
+            const vb = map_b.get(name) orelse {
+                missing_b += 1;
+                continue;
+            };
+            if (va.len != vb.len) {
+                mismatched_len += 1;
+                continue;
+            }
+            const d = computeTensorDiff(va, vb);
+            matched += 1;
+            rmse_sum += d.rmse;
+            if (d.max_abs > global_max_err) global_max_err = d.max_abs;
+            if (d.cosine < worst_cos) {
+                worst_cos = d.cosine;
+                worst_name = name;
+            }
+        }
+        var extra_b: usize = 0;
+        var it_b = map_b.keyIterator();
+        while (it_b.next()) |k| {
+            if (!map_a.contains(k.*)) extra_b += 1;
+        }
+        const mean_rmse: f64 = if (matched > 0) rmse_sum / @as(f64, @floatFromInt(matched)) else 0.0;
+        try out.print("diff {s} vs {s}\n", .{ path_a, path_b });
+        try out.print("matched: {d}, missing_in_b: {d}, extra_in_b: {d}, shape_mismatch: {d}\n", .{
+            matched, missing_b, extra_b, mismatched_len,
+        });
+        try out.print("max_abs_err: {d:.6}, mean_rmse: {d:.6}, worst_cosine: {d:.6} ({s})\n", .{
+            global_max_err, mean_rmse, worst_cos, worst_name,
+        });
+        try out.flush();
+        return;
+    }
+
     try printUsage(out);
     try out.flush();
 }
@@ -293,13 +356,74 @@ const ValidateStats = struct {
     }
 };
 
+fn readModelFile(io: std.Io, allocator: std.mem.Allocator, path: []const u8) ![]u8 {
+    const file = try std.Io.Dir.cwd().openFile(io, path, .{});
+    defer file.close(io);
+    const stat = try file.stat(io);
+    if (stat.size > 2 * 1024 * 1024 * 1024) return error.FileTooLarge;
+    const bytes = try allocator.alloc(u8, @intCast(stat.size));
+    const n = try file.readPositionalAll(io, bytes, 0);
+    return bytes[0..n];
+}
+
+fn loadTensorMap(allocator: std.mem.Allocator, bytes: []const u8) !std.StringHashMap([]f32) {
+    var map = std.StringHashMap([]f32).init(allocator);
+    switch (tensor.formats.ggml.detectFormat(bytes)) {
+        .safetensors => {
+            var parsed = try tensor.formats.safetensors.parseHeader(allocator, bytes);
+            var it = parsed.entries.iterator();
+            while (it.next()) |kv| {
+                const name = try allocator.dupe(u8, kv.key_ptr.*);
+                const vals = try parsed.readF32Alloc(allocator, kv.key_ptr.*);
+                try map.put(name, vals);
+            }
+            parsed.deinit(allocator);
+        },
+        .gguf => {
+            var parsed = try tensor.formats.gguf.parse(allocator, bytes);
+            var it = parsed.tensors.iterator();
+            while (it.next()) |kv| {
+                const name = try allocator.dupe(u8, kv.key_ptr.*);
+                const vals = try parsed.readF32Alloc(allocator, kv.key_ptr.*);
+                try map.put(name, vals);
+            }
+            parsed.deinit();
+        },
+        else => return error.InvalidModel,
+    }
+    return map;
+}
+
+const TensorDiff = struct {
+    max_abs: f32,
+    rmse: f32,
+    cosine: f32,
+};
+
+fn computeTensorDiff(a: []const f32, b: []const f32) TensorDiff {
+    if (a.len == 0) return .{ .max_abs = 0.0, .rmse = 0.0, .cosine = 1.0 };
+    var max_abs: f32 = 0.0;
+    var sq_err: f64 = 0.0;
+    for (a, b) |x, y| {
+        const d = @abs(x - y);
+        if (d > max_abs) max_abs = d;
+        sq_err += @as(f64, d) * @as(f64, d);
+    }
+    return .{
+        .max_abs = max_abs,
+        .rmse = @floatCast(@sqrt(sq_err / @as(f64, @floatFromInt(a.len)))),
+        .cosine = tensor.autograd.cosineSimilarity(a, b),
+    };
+}
+
 fn printUsage(out: anytype) !void {
     try out.print(
         \\usage: zig-tensor <command> [options]
         \\  info
         \\  inspect <model> [--tensors|-v] [--json]
         \\  validate <model>
-        \\  quantize <in.safetensors|in.gguf> <out.gguf> [--type q8_0|q5_1|q5_0|q4_1|q4_0|f16|bf16|f32]
+        \\  diff <model_a> <model_b>
+        \\  quantize <in.safetensors|in.gguf> <out.gguf> [--type q8_0|q6_k|q5_1|q5_0|q4_k|q4_1|q4_0|f16|bf16|f32]
         \\
     , .{});
 }
@@ -320,7 +444,7 @@ fn quantizeTensorPayload(
     const cols = ne[0];
     const rows = if (cols > 0) f32_vals.len / cols else 0;
     const qtype: tensor.QuantType = switch (target_qtype) {
-        .q8_0, .q5_1, .q5_0, .q4_1, .q4_0 => if (shouldBlockQuantize(name, ne.len, cols, target_qtype)) target_qtype else .f32,
+        .q8_0, .q6_k, .q5_1, .q5_0, .q4_k, .q4_1, .q4_0 => if (shouldBlockQuantize(name, ne.len, cols, target_qtype)) target_qtype else .f32,
         .f16, .bf16 => if (ne.len >= 2) target_qtype else .f32,
         else => .f32,
     };
@@ -339,8 +463,10 @@ fn quantizeTensorPayload(
 
 fn parseQuantArg(s: []const u8) !tensor.QuantType {
     if (std.mem.eql(u8, s, "q8_0") or std.mem.eql(u8, s, "q8")) return .q8_0;
+    if (std.mem.eql(u8, s, "q6_k") or std.mem.eql(u8, s, "q6k")) return .q6_k;
     if (std.mem.eql(u8, s, "q5_1")) return .q5_1;
     if (std.mem.eql(u8, s, "q5_0") or std.mem.eql(u8, s, "q5")) return .q5_0;
+    if (std.mem.eql(u8, s, "q4_k") or std.mem.eql(u8, s, "q4k") or std.mem.eql(u8, s, "q4_k_m")) return .q4_k;
     if (std.mem.eql(u8, s, "q4_1")) return .q4_1;
     if (std.mem.eql(u8, s, "q4_0") or std.mem.eql(u8, s, "q4")) return .q4_0;
     if (std.mem.eql(u8, s, "f16")) return .f16;
@@ -349,16 +475,20 @@ fn parseQuantArg(s: []const u8) !tensor.QuantType {
     return error.UnsupportedQuantType;
 }
 
-test "parseQuantArg, shouldBlockQuantize, and ValidateStats" {
+test "parseQuantArg, shouldBlockQuantize, ValidateStats, and computeTensorDiff" {
     try std.testing.expectEqual(tensor.QuantType.q8_0, try parseQuantArg("q8"));
+    try std.testing.expectEqual(tensor.QuantType.q6_k, try parseQuantArg("q6_k"));
     try std.testing.expectEqual(tensor.QuantType.q5_1, try parseQuantArg("q5_1"));
     try std.testing.expectEqual(tensor.QuantType.q5_0, try parseQuantArg("q5"));
+    try std.testing.expectEqual(tensor.QuantType.q4_k, try parseQuantArg("q4_k_m"));
     try std.testing.expectEqual(tensor.QuantType.q4_1, try parseQuantArg("q4_1"));
     try std.testing.expectEqual(tensor.QuantType.q4_0, try parseQuantArg("q4_0"));
     try std.testing.expectEqual(tensor.QuantType.bf16, try parseQuantArg("bf16"));
     try std.testing.expectError(error.UnsupportedQuantType, parseQuantArg("nope"));
 
     try std.testing.expect(shouldBlockQuantize("encoder.proj.weight", 2, 64, .q8_0));
+    try std.testing.expect(shouldBlockQuantize("encoder.proj.weight", 2, 256, .q4_k));
+    try std.testing.expect(!shouldBlockQuantize("encoder.proj.weight", 2, 128, .q4_k));
     try std.testing.expect(!shouldBlockQuantize("encoder.proj.bias", 2, 64, .q8_0));
     try std.testing.expect(!shouldBlockQuantize("encoder.layernorm.weight", 2, 64, .q8_0));
     try std.testing.expect(!shouldBlockQuantize("encoder.proj.weight", 1, 64, .q8_0));
@@ -373,4 +503,8 @@ test "parseQuantArg, shouldBlockQuantize, and ValidateStats" {
     try std.testing.expectEqual(@as(usize, 1), st.bad_tensors);
     try std.testing.expectApproxEqAbs(@as(f32, -1.5), st.global_min, 1e-6);
     try std.testing.expectApproxEqAbs(@as(f32, 2.5), st.global_max, 1e-6);
+
+    const d = computeTensorDiff(&.{ 1.0, 2.0, 3.0, 4.0 }, &.{ 1.0, 2.1, 3.0, 3.9 });
+    try std.testing.expectApproxEqAbs(@as(f32, 0.1), d.max_abs, 1e-5);
+    try std.testing.expect(d.cosine > 0.999);
 }
