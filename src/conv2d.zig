@@ -34,12 +34,24 @@ pub const Pool2dParams = struct {
     count_include_pad: bool = true,
 };
 
+pub const Pad2dMode = enum {
+    constant,
+    reflect,
+    replicate,
+};
+
 pub fn conv2dOutDim(in_dim: usize, kernel: usize, stride: usize, pad: usize, dilation: usize) usize {
     if (kernel == 0 or stride == 0 or dilation == 0) return 0;
     const eff_k = dilation * (kernel - 1) + 1;
     const padded = in_dim + 2 * pad;
     if (padded < eff_k) return 0;
     return (padded - eff_k) / stride + 1;
+}
+
+pub fn convTranspose2dOutDim(in_dim: usize, kernel: usize, stride: usize, pad: usize, dilation: usize, output_padding: usize) usize {
+    if (in_dim == 0 or kernel == 0 or stride == 0 or dilation == 0) return 0;
+    const base = (in_dim - 1) * stride + dilation * (kernel - 1) + output_padding + 1;
+    return if (base > 2 * pad) base - 2 * pad else 0;
 }
 
 pub fn pool2dOutDim(in_dim: usize, kernel: usize, stride_raw: usize, pad: usize, ceil_mode: bool) usize {
@@ -434,6 +446,192 @@ pub fn resizeBilinear2d(
     }
 }
 
+/// 2D Transposed Convolution (`nn.ConvTranspose2d`, e.g. DBNet OCR / U-Net / VAE upsampling).
+/// Weight layout (PyTorch standard): `[c_in, c_out * kh * kw]`.
+pub fn convTranspose2d(
+    allocator: std.mem.Allocator,
+    input: []const f32,
+    c_in: usize,
+    h_in: usize,
+    w_in: usize,
+    weight: *const WeightMatrix,
+    bias: ?[]const f32,
+    c_out: usize,
+    kh: usize,
+    kw: usize,
+    stride_h: usize,
+    stride_w: usize,
+    pad_h: usize,
+    pad_w: usize,
+    dil_h: usize,
+    dil_w: usize,
+    out_pad_h: usize,
+    out_pad_w: usize,
+    out: []f32,
+) !void {
+    if (stride_h == 0 or stride_w == 0 or dil_h == 0 or dil_w == 0 or kh == 0 or kw == 0 or c_out == 0) return error.InvalidArgument;
+    const h_out = convTranspose2dOutDim(h_in, kh, stride_h, pad_h, dil_h, out_pad_h);
+    const w_out = convTranspose2dOutDim(w_in, kw, stride_w, pad_w, dil_w, out_pad_w);
+    const spatial_out = h_out * w_out;
+    const spatial_in = h_in * w_in;
+    if (spatial_out == 0 or spatial_in == 0) return;
+    const ck = c_out * kh * kw;
+    if (weight.rows != c_in or weight.cols != ck) return error.InvalidArgument;
+
+    for (0..c_out) |oc| {
+        const init_v: f32 = if (bias) |b| b[oc] else 0.0;
+        @memset(out[oc * spatial_out .. (oc + 1) * spatial_out], init_v);
+    }
+
+    const owned_w: ?[]f32 = if (weight.asF32() == null) try weight.toF32Alloc(allocator) else null;
+    defer if (owned_w) |wf| allocator.free(wf);
+    const w_f32 = weight.asF32() orelse owned_w.?;
+
+    const max_tile: usize = @max(1, @min(spatial_in, (1024 * 1024) / @max(ck, 1)));
+    const col_buf = try allocator.alloc(f32, ck * max_tile);
+    defer allocator.free(col_buf);
+
+    const ph_i: isize = @intCast(pad_h);
+    const pw_i: isize = @intCast(pad_w);
+    const sh_i: isize = @intCast(stride_h);
+    const sw_i: isize = @intCast(stride_w);
+    const dh_i: isize = @intCast(dil_h);
+    const dw_i: isize = @intCast(dil_w);
+    const h_out_i: isize = @intCast(h_out);
+    const w_out_i: isize = @intCast(w_out);
+
+    var p0: usize = 0;
+    while (p0 < spatial_in) : (p0 += max_tile) {
+        const tile = @min(max_tile, spatial_in - p0);
+        gemm.sgemm(true, false, ck, tile, c_in, 1.0, w_f32, ck, input[p0..], spatial_in, 0.0, col_buf[0 .. ck * tile], tile);
+
+        for (0..c_out) |oc| {
+            const dst_c = out[oc * spatial_out .. (oc + 1) * spatial_out];
+            for (0..kh) |ky| {
+                const ky_off = @as(isize, @intCast(ky)) * dh_i - ph_i;
+                for (0..kw) |kx| {
+                    const kx_off = @as(isize, @intCast(kx)) * dw_i - pw_i;
+                    const row = col_buf[((oc * kh + ky) * kw + kx) * tile ..][0..tile];
+                    for (0..tile) |dt| {
+                        const pos = p0 + dt;
+                        const iy = pos / w_in;
+                        const ix = pos % w_in;
+                        const oy = @as(isize, @intCast(iy)) * sh_i + ky_off;
+                        const ox = @as(isize, @intCast(ix)) * sw_i + kx_off;
+                        if (oy >= 0 and oy < h_out_i and ox >= 0 and ox < w_out_i) {
+                            dst_c[@as(usize, @intCast(oy)) * w_out + @as(usize, @intCast(ox))] += row[dt];
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Channels-first 2D LayerNorm (ConvNeXt / Swin / OCR backbones): normalizes across `channels`
+/// independently at every spatial position `(y, x)` in `[channels, h, w]`.
+pub fn layerNorm2dInplace(
+    x: []f32,
+    channels: usize,
+    spatial: usize,
+    gamma: ?[]const f32,
+    beta: ?[]const f32,
+    eps: f32,
+) void {
+    if (channels == 0 or spatial == 0) return;
+    const inv_c: f64 = 1.0 / @as(f64, @floatFromInt(channels));
+    for (0..spatial) |p| {
+        var sum: f64 = 0.0;
+        for (0..channels) |c| sum += x[c * spatial + p];
+        const mean = sum * inv_c;
+        var sq: f64 = 0.0;
+        for (0..channels) |c| {
+            const d = @as(f64, x[c * spatial + p]) - mean;
+            sq += d * d;
+        }
+        const inv_std: f32 = @floatCast(1.0 / @sqrt(sq * inv_c + @as(f64, eps)));
+        const mean_f: f32 = @floatCast(mean);
+        for (0..channels) |c| {
+            const g: f32 = if (gamma) |gg| gg[c] else 1.0;
+            const b: f32 = if (beta) |bb| bb[c] else 0.0;
+            x[c * spatial + p] = (x[c * spatial + p] - mean_f) * inv_std * g + b;
+        }
+    }
+}
+
+inline fn reflectCoord(idx_in: isize, n: isize) usize {
+    if (n <= 1) return 0;
+    var i = idx_in;
+    while (i < 0 or i >= n) {
+        if (i < 0) i = -i;
+        if (i >= n) i = 2 * (n - 1) - i;
+    }
+    return @intCast(i);
+}
+
+/// Pad a channels-first 2D feature map `[channels, h_in, w_in]` -> `[channels, h_in + pt + pb, w_in + pl + pr]`.
+pub fn pad2d(
+    input: []const f32,
+    channels: usize,
+    h_in: usize,
+    w_in: usize,
+    pad_top: usize,
+    pad_bottom: usize,
+    pad_left: usize,
+    pad_right: usize,
+    mode: Pad2dMode,
+    constant_val: f32,
+    out: []f32,
+) void {
+    const h_out = h_in + pad_top + pad_bottom;
+    const w_out = w_in + pad_left + pad_right;
+    if (h_out == 0 or w_out == 0 or channels == 0) return;
+    const spatial_in = h_in * w_in;
+    const spatial_out = h_out * w_out;
+    const h_in_i: isize = @intCast(h_in);
+    const w_in_i: isize = @intCast(w_in);
+    const pt_i: isize = @intCast(pad_top);
+    const pl_i: isize = @intCast(pad_left);
+
+    for (0..channels) |c| {
+        const src_c = input[c * spatial_in .. (c + 1) * spatial_in];
+        const dst_c = out[c * spatial_out .. (c + 1) * spatial_out];
+        for (0..h_out) |oy| {
+            const iy_s = @as(isize, @intCast(oy)) - pt_i;
+            const dst_row = dst_c[oy * w_out .. (oy + 1) * w_out];
+            if (mode == .constant and (iy_s < 0 or iy_s >= h_in_i)) {
+                @memset(dst_row, constant_val);
+                continue;
+            }
+            const iy: usize = switch (mode) {
+                .constant => @intCast(iy_s),
+                .replicate => @intCast(math.clamp(iy_s, 0, h_in_i - 1)),
+                .reflect => reflectCoord(iy_s, h_in_i),
+            };
+            const src_row = src_c[iy * w_in .. (iy + 1) * w_in];
+            if (pad_left + w_in <= w_out) {
+                @memcpy(dst_row[pad_left .. pad_left + w_in], src_row);
+            }
+            for (0..pad_left) |ox| {
+                const ix_s = @as(isize, @intCast(ox)) - pl_i;
+                dst_row[ox] = switch (mode) {
+                    .constant => constant_val,
+                    .replicate => src_row[0],
+                    .reflect => src_row[reflectCoord(ix_s, w_in_i)],
+                };
+            }
+            for (pad_left + w_in..w_out) |ox| {
+                const ix_s = @as(isize, @intCast(ox)) - pl_i;
+                dst_row[ox] = switch (mode) {
+                    .constant => constant_val,
+                    .replicate => src_row[w_in - 1],
+                    .reflect => src_row[reflectCoord(ix_s, w_in_i)],
+                };
+            }
+        }
+    }
+}
+
 test "conv2d dense, padded, strided, and depthwise grouped match analytical reference" {
     const a = std.testing.allocator;
     // 1x3x3 input with 1x2x2 kernel, stride 1, pad 0 -> 1x2x2
@@ -491,4 +689,36 @@ test "maxPool2d, avgPool2d, globalAvgPool2d, batchNorm2dInplace, and resizeBilin
     try std.testing.expectApproxEqAbs(@as(f32, 0.0), grid3x3[0], 1e-5);
     try std.testing.expectApproxEqAbs(@as(f32, 3.0), grid3x3[4], 1e-5);
     try std.testing.expectApproxEqAbs(@as(f32, 6.0), grid3x3[8], 1e-5);
+}
+
+test "convTranspose2d, layerNorm2dInplace, and pad2d" {
+    const a = std.testing.allocator;
+    // 1x2x2 input upsampled with 2x2 stride-2 kernel -> 1x4x4
+    const in = [_]f32{ 1, 2, 3, 4 };
+    const w_vals = [_]f32{ 1, 2, 3, 4 };
+    var w = try WeightMatrix.fromF32(a, 1, 4, &w_vals);
+    defer w.deinit(a);
+    try std.testing.expectEqual(@as(usize, 4), convTranspose2dOutDim(2, 2, 2, 0, 1, 0));
+    var out: [16]f32 = undefined;
+    try convTranspose2d(a, &in, 1, 2, 2, &w, null, 1, 2, 2, 2, 2, 0, 0, 1, 1, 0, 0, &out);
+    // Top-left 2x2 is 1*[1,2;3,4], bottom-right 2x2 is 4*[1,2;3,4]
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), out[0], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 2.0), out[1], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 16.0), out[15], 1e-5);
+
+    // LayerNorm2d across channels=4 at 2 spatial pixels
+    var ln = [_]f32{ 1, 10, 2, 20, 3, 30, 4, 40 }; // [4, 2]
+    layerNorm2dInplace(&ln, 4, 2, null, null, 1e-5);
+    const mean_p0 = (ln[0] + ln[2] + ln[4] + ln[6]) / 4.0;
+    const mean_p1 = (ln[1] + ln[3] + ln[5] + ln[7]) / 4.0;
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), mean_p0, 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), mean_p1, 1e-5);
+
+    // pad2d reflect on 1x2x2 -> 1x4x4
+    var p_out: [16]f32 = undefined;
+    pad2d(&in, 1, 2, 2, 1, 1, 1, 1, .reflect, 0.0, &p_out);
+    // row 0 reflects row 1 ([3,4]) -> [4, 3, 4, 3]
+    try std.testing.expectEqualSlices(f32, &.{ 4, 3, 4, 3 }, p_out[0..4]);
+    // row 1 is row 0 ([1,2]) -> [2, 1, 2, 1]
+    try std.testing.expectEqualSlices(f32, &.{ 2, 1, 2, 1 }, p_out[4..8]);
 }
