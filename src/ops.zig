@@ -246,6 +246,87 @@ pub fn swiglu(gate: []const f32, up: []const f32, out: []f32) void {
     }
 }
 
+inline fn tanhVec(x: Vec) Vec {
+    const one: Vec = @splat(1.0);
+    const neg_one: Vec = @splat(-1.0);
+    const zero: Vec = @splat(0.0);
+    const neg_two: Vec = @splat(-2.0);
+    const max_ax: Vec = @splat(20.0);
+    const ax = @min(max_ax, @abs(x));
+    const e = @exp(neg_two * ax);
+    const mag = (one - e) / (one + e);
+    return @select(f32, x < zero, neg_one * mag, mag);
+}
+
+/// SIMD tanh-approximation GELU matching `torch.nn.functional.gelu(..., approximate='tanh')`
+/// (used by Gemma, GPT-2, ViT, T5): `0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3)))`.
+pub fn geluApproxInplace(x: []f32) void {
+    const half_v: Vec = @splat(0.5);
+    const one_v: Vec = @splat(1.0);
+    const c_v: Vec = @splat(0.7978845608028654); // sqrt(2 / pi)
+    const k_v: Vec = @splat(0.044715);
+    var i: usize = 0;
+    while (i + VecLen <= x.len) : (i += VecLen) {
+        const xv: Vec = x[i..][0..VecLen].*;
+        const inner = c_v * @mulAdd(Vec, k_v * xv * xv, xv, xv);
+        x[i..][0..VecLen].* = half_v * xv * (one_v + tanhVec(inner));
+    }
+    while (i < x.len) : (i += 1) {
+        const v = x[i];
+        const inner = 0.7978845608028654 * (v + 0.044715 * v * v * v);
+        x[i] = 0.5 * v * (1.0 + math.tanh(inner));
+    }
+}
+
+/// GeGLU gated activation (Gemma / T5-v1.1): `out[i] = geluApprox(gate[i]) * up[i]`.
+pub fn geglu(gate: []const f32, up: []const f32, out: []f32) void {
+    const half_v: Vec = @splat(0.5);
+    const one_v: Vec = @splat(1.0);
+    const c_v: Vec = @splat(0.7978845608028654);
+    const k_v: Vec = @splat(0.044715);
+    var i: usize = 0;
+    while (i + VecLen <= out.len) : (i += VecLen) {
+        const gv: Vec = gate[i..][0..VecLen].*;
+        const uv: Vec = up[i..][0..VecLen].*;
+        const inner = c_v * @mulAdd(Vec, k_v * gv * gv, gv, gv);
+        out[i..][0..VecLen].* = (half_v * gv * (one_v + tanhVec(inner))) * uv;
+    }
+    while (i < out.len) : (i += 1) {
+        const g = gate[i];
+        const inner = 0.7978845608028654 * (g + 0.044715 * g * g * g);
+        out[i] = 0.5 * g * (1.0 + math.tanh(inner)) * up[i];
+    }
+}
+
+/// Concatenate two 2D matrices along the last dimension:
+/// `[rows, a_cols]` + `[rows, b_cols]` -> `[rows, a_cols + b_cols]`.
+pub fn concatLastDim(a: []const f32, a_cols: usize, b: []const f32, b_cols: usize, out: []f32, rows: usize) void {
+    const out_cols = a_cols + b_cols;
+    for (0..rows) |r| {
+        const dst = out[r * out_cols .. (r + 1) * out_cols];
+        @memcpy(dst[0..a_cols], a[r * a_cols .. (r + 1) * a_cols]);
+        @memcpy(dst[a_cols..out_cols], b[r * b_cols .. (r + 1) * b_cols]);
+    }
+}
+
+/// Split a 2D matrix `[rows, a_cols + b_cols]` along the last dimension into `[rows, a_cols]` and `[rows, b_cols]`.
+pub fn splitLastDim(src: []const f32, a_cols: usize, b_cols: usize, out_a: []f32, out_b: []f32, rows: usize) void {
+    const src_cols = a_cols + b_cols;
+    for (0..rows) |r| {
+        const row = src[r * src_cols .. (r + 1) * src_cols];
+        @memcpy(out_a[r * a_cols .. (r + 1) * a_cols], row[0..a_cols]);
+        @memcpy(out_b[r * b_cols .. (r + 1) * b_cols], row[a_cols..src_cols]);
+    }
+}
+
+/// Fill positions in `x` with `value` wherever `mask[i]` is `true`.
+pub fn maskedFillInplace(x: []f32, mask: []const bool, value: f32) void {
+    const n = @min(x.len, mask.len);
+    for (0..n) |i| {
+        if (mask[i]) x[i] = value;
+    }
+}
+
 /// SIMD row-wise LayerNorm over `[rows, d]`: `y = (x - mean) / sqrt(var + eps) * gamma + beta`.
 pub fn layerNorm(
     x: []const f32,
@@ -1816,4 +1897,32 @@ test "flashAttentionGqaMT, sliding window, embeddingLookup, transpose2D, and ele
             try std.testing.expectApproxEqAbs(want, out_gqa[3 * NQ * HD + h * HD + d], 1e-5);
         }
     }
+
+    // geluApproxInplace, geglu, concatLastDim/splitLastDim, maskedFillInplace
+    var ga = [_]f32{ -2.0, -1.0, 0.0, 1.0, 2.0 };
+    const ga_ref = ga;
+    geluApproxInplace(&ga);
+    for (ga_ref, ga) |x_val, y_val| {
+        const inner = 0.7978845608028654 * (x_val + 0.044715 * x_val * x_val * x_val);
+        try std.testing.expectApproxEqAbs(0.5 * x_val * (1.0 + math.tanh(inner)), y_val, 1e-5);
+    }
+    var geg: [5]f32 = undefined;
+    geglu(&ga_ref, &.{ 2, 2, 2, 2, 2 }, &geg);
+    for (ga, geg) |g_v, out_v| try std.testing.expectApproxEqAbs(g_v * 2.0, out_v, 1e-5);
+
+    const ca = [_]f32{ 1, 2, 3, 4 }; // [2, 2]
+    const cb = [_]f32{ 10, 20 }; // [2, 1]
+    var cc: [6]f32 = undefined;
+    concatLastDim(&ca, 2, &cb, 1, &cc, 2);
+    try std.testing.expectEqualSlices(f32, &.{ 1, 2, 10, 3, 4, 20 }, &cc);
+    var sa: [4]f32 = undefined;
+    var sb: [2]f32 = undefined;
+    splitLastDim(&cc, 2, 1, &sa, &sb, 2);
+    try std.testing.expectEqualSlices(f32, &ca, &sa);
+    try std.testing.expectEqualSlices(f32, &cb, &sb);
+
+    maskedFillInplace(&cc, &.{ false, true, false, false, true, false }, -99.0);
+    try std.testing.expectEqual(@as(f32, -99.0), cc[1]);
+    try std.testing.expectEqual(@as(f32, -99.0), cc[4]);
+    try std.testing.expectEqual(@as(f32, 10.0), cc[2]);
 }
