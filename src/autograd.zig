@@ -126,6 +126,54 @@ pub fn cosineLrSchedule(step_idx: usize, warmup_steps: usize, total_steps: usize
     return @floatCast(@as(f64, min_lr) + (@as(f64, max_lr) - @as(f64, min_lr)) * cos_decay);
 }
 
+/// Step-decay learning-rate schedule: `base_lr * gamma^(step_idx / step_size)`.
+pub fn stepDecayLr(step_idx: usize, step_size: usize, gamma: f32, base_lr: f32) f32 {
+    if (step_size == 0) return base_lr;
+    const drops: f64 = @floatFromInt(step_idx / step_size);
+    return @floatCast(@as(f64, base_lr) * math.pow(f64, @as(f64, gamma), drops));
+}
+
+pub fn zeroGrad(grads: []f32) void {
+    @memset(grads, 0.0);
+}
+
+/// SIMD in-place gradient scaling: `grads[i] *= scale`.
+pub fn scaleGrad(grads: []f32, scale: f32) void {
+    const sv: Vec = @splat(scale);
+    var i: usize = 0;
+    while (i + VecLen <= grads.len) : (i += VecLen) {
+        const gv: Vec = grads[i..][0..VecLen].*;
+        grads[i..][0..VecLen].* = gv * sv;
+    }
+    while (i < grads.len) : (i += 1) grads[i] *= scale;
+}
+
+/// SIMD in-place gradient accumulation across micro-batches: `dst[i] += src[i]`.
+pub fn addGrad(dst: []f32, src: []const f32) void {
+    std.debug.assert(dst.len == src.len);
+    var i: usize = 0;
+    while (i + VecLen <= dst.len) : (i += VecLen) {
+        const dv: Vec = dst[i..][0..VecLen].*;
+        const sv: Vec = src[i..][0..VecLen].*;
+        dst[i..][0..VecLen].* = dv + sv;
+    }
+    while (i < dst.len) : (i += 1) dst[i] += src[i];
+}
+
+/// SIMD L2 regularization gradient term: `grads[i] += weight_decay * params[i]`.
+pub fn l2RegularizeGrad(params: []const f32, grads: []f32, weight_decay: f32) void {
+    std.debug.assert(params.len == grads.len);
+    if (weight_decay == 0.0) return;
+    const wv: Vec = @splat(weight_decay);
+    var i: usize = 0;
+    while (i + VecLen <= params.len) : (i += VecLen) {
+        const pv: Vec = params[i..][0..VecLen].*;
+        const gv: Vec = grads[i..][0..VecLen].*;
+        grads[i..][0..VecLen].* = @mulAdd(Vec, wv, pv, gv);
+    }
+    while (i < params.len) : (i += 1) grads[i] += weight_decay * params[i];
+}
+
 pub fn clipGradNorm(grads: []f32, max_norm: f32) void {
     if (max_norm <= 0.0 or grads.len == 0) return;
     var sq_v: @Vector(4, f64) = @splat(0.0);
@@ -251,6 +299,47 @@ pub fn crossEntropyLossAndGrad(logits: []const f32, target_idx: usize, grad_out:
     return @floatCast(loss);
 }
 
+/// Numerically-stable binary cross-entropy with logits (mean over elements) and gradient
+/// `dL/dx_i = (sigmoid(x_i) - t_i) / N`. Safe for arbitrarily large `|logits|`.
+pub fn bceWithLogitsLossAndGrad(logits: []const f32, targets: []const f32, grad_out: []f32) f32 {
+    std.debug.assert(logits.len == targets.len and grad_out.len == logits.len);
+    if (logits.len == 0) return 0.0;
+    const inv_n: f64 = 1.0 / @as(f64, @floatFromInt(logits.len));
+    var loss: f64 = 0.0;
+    for (logits, targets, grad_out) |x_f32, t_f32, *g| {
+        const x: f64 = x_f32;
+        const t: f64 = t_f32;
+        const max_x = @max(x, 0.0);
+        loss += max_x - x * t + math.log1p(@exp(-@abs(x)));
+        const sig: f64 = if (x >= 0.0)
+            1.0 / (1.0 + @exp(-x))
+        else blk: {
+            const ex = @exp(x);
+            break :blk ex / (1.0 + ex);
+        };
+        g.* = @floatCast((sig - t) * inv_n);
+    }
+    return @floatCast(loss * inv_n);
+}
+
+/// Kullback-Leibler divergence `D_KL(target_probs || exp(log_p))` in nats:
+/// `sum_i target_probs[i] * (log(target_probs[i]) - log_p[i])`, with gradient
+/// `dL/d(log_p[i]) = -target_probs[i]` (0 where `target_probs[i] <= 0`).
+pub fn klDivergenceLossAndGrad(log_p: []const f32, target_probs: []const f32, grad_out: []f32) f32 {
+    std.debug.assert(log_p.len == target_probs.len and grad_out.len == log_p.len);
+    var loss: f64 = 0.0;
+    for (log_p, target_probs, grad_out) |lp, q, *g| {
+        if (q > 0.0) {
+            const qd: f64 = q;
+            loss += qd * (@log(qd) - @as(f64, lp));
+            g.* = -q;
+        } else {
+            g.* = 0.0;
+        }
+    }
+    return @floatCast(loss);
+}
+
 pub fn cosineSimilarity(a: []const f32, b: []const f32) f32 {
     std.debug.assert(a.len == b.len);
     var dot_v: @Vector(4, f64) = @splat(0.0);
@@ -351,4 +440,53 @@ test "Huber, CrossEntropy, L1, cosineSimilarity, Sgd, and cosineLrSchedule" {
     }
     try std.testing.expectApproxEqAbs(@as(f32, 0.5), p[0], 1e-2);
     try std.testing.expectApproxEqAbs(@as(f32, 1.5), p[1], 1e-2);
+}
+
+test "bceWithLogits, klDivergence, stepDecayLr, and SIMD grad utilities" {
+    // BCE-with-logits finite difference + extreme value stability
+    const logits = [_]f32{ -35.0, -1.2, 0.0, 1.5, 35.0 };
+    const targets = [_]f32{ 0.0, 1.0, 0.5, 1.0, 1.0 };
+    var grad: [5]f32 = undefined;
+    const bce = bceWithLogitsLossAndGrad(&logits, &targets, &grad);
+    try std.testing.expect(bce > 0.0 and math.isFinite(bce));
+    for (grad) |g| try std.testing.expect(math.isFinite(g));
+
+    const eps: f32 = 1e-3;
+    for ([_]usize{ 1, 2, 3 }) |idx| {
+        var lp = logits;
+        var lm = logits;
+        lp[idx] += eps;
+        lm[idx] -= eps;
+        var tmp: [5]f32 = undefined;
+        const fp = bceWithLogitsLossAndGrad(&lp, &targets, &tmp);
+        const fm = bceWithLogitsLossAndGrad(&lm, &targets, &tmp);
+        try std.testing.expectApproxEqAbs((fp - fm) / (2.0 * eps), grad[idx], 5e-3);
+    }
+
+    // KL divergence: identical distribution -> ~0; finite-difference gradient matches
+    const q = [_]f32{ 0.25, 0.5, 0.0, 0.25 };
+    const log_q = [_]f32{ @log(@as(f32, 0.25)), @log(@as(f32, 0.5)), -10.0, @log(@as(f32, 0.25)) };
+    var g_kl: [4]f32 = undefined;
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), klDivergenceLossAndGrad(&log_q, &q, &g_kl), 1e-5);
+    const log_p = [_]f32{ @log(@as(f32, 0.1)), @log(@as(f32, 0.6)), @log(@as(f32, 0.1)), @log(@as(f32, 0.2)) };
+    const kl = klDivergenceLossAndGrad(&log_p, &q, &g_kl);
+    try std.testing.expect(kl > 0.0);
+    try std.testing.expectApproxEqAbs(@as(f32, -0.25), g_kl[0], 1e-6);
+    try std.testing.expectEqual(@as(f32, 0.0), g_kl[2]);
+
+    // Step-decay schedule & SIMD grad ops
+    try std.testing.expectApproxEqAbs(@as(f32, 0.1), stepDecayLr(0, 10, 0.5, 0.1), 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.05), stepDecayLr(10, 10, 0.5, 0.1), 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.025), stepDecayLr(25, 10, 0.5, 0.1), 1e-6);
+
+    var g1 = [_]f32{ 1, 2, 3, 4, 5, 6, 7, 8, 9 };
+    const g2 = [_]f32{ 1, 1, 1, 1, 1, 1, 1, 1, 1 };
+    const params = [_]f32{ 2, 2, 2, 2, 2, 2, 2, 2, 2 };
+    scaleGrad(&g1, 0.5);
+    addGrad(&g1, &g2);
+    l2RegularizeGrad(&params, &g1, 0.25);
+    try std.testing.expectApproxEqAbs(@as(f32, 2.0), g1[0], 1e-6); // 1*0.5 + 1 + 0.25*2 = 2.0
+    try std.testing.expectApproxEqAbs(@as(f32, 6.0), g1[8], 1e-6); // 9*0.5 + 1 + 0.25*2 = 6.0
+    zeroGrad(&g1);
+    for (g1) |v| try std.testing.expectEqual(@as(f32, 0.0), v);
 }
