@@ -111,6 +111,142 @@ pub fn sgemm(
     }
 }
 
+/// Strided batched SGEMM: for each `bi in 0..batch`, computes
+/// `C[bi] = alpha * op(A[bi]) @ op(B[bi]) + beta * C[bi]`, parallelized across batches.
+pub fn sgemmBatched(
+    trans_a: bool,
+    trans_b: bool,
+    batch: usize,
+    m: usize,
+    n: usize,
+    k: usize,
+    alpha: f32,
+    a: []const f32,
+    stride_a: usize,
+    lda: usize,
+    b: []const f32,
+    stride_b: usize,
+    ldb: usize,
+    beta: f32,
+    c: []f32,
+    stride_c: usize,
+    ldc: usize,
+    n_threads: usize,
+) void {
+    if (batch == 0 or m == 0 or n == 0) return;
+    const Ctx = struct {
+        trans_a: bool,
+        trans_b: bool,
+        m: usize,
+        n: usize,
+        k: usize,
+        alpha: f32,
+        a: []const f32,
+        stride_a: usize,
+        lda: usize,
+        b: []const f32,
+        stride_b: usize,
+        ldb: usize,
+        beta: f32,
+        c: []f32,
+        stride_c: usize,
+        ldc: usize,
+    };
+    const runBatch = struct {
+        fn exec(raw: *anyopaque, bi: usize) void {
+            const ctx: *const Ctx = @ptrCast(@alignCast(raw));
+            sgemm(
+                ctx.trans_a,
+                ctx.trans_b,
+                ctx.m,
+                ctx.n,
+                ctx.k,
+                ctx.alpha,
+                ctx.a[bi * ctx.stride_a ..],
+                ctx.lda,
+                ctx.b[bi * ctx.stride_b ..],
+                ctx.ldb,
+                ctx.beta,
+                ctx.c[bi * ctx.stride_c ..],
+                ctx.ldc,
+            );
+        }
+    }.exec;
+    var ctx = Ctx{
+        .trans_a = trans_a,
+        .trans_b = trans_b,
+        .m = m,
+        .n = n,
+        .k = k,
+        .alpha = alpha,
+        .a = a,
+        .stride_a = stride_a,
+        .lda = lda,
+        .b = b,
+        .stride_b = stride_b,
+        .ldb = ldb,
+        .beta = beta,
+        .c = c,
+        .stride_c = stride_c,
+        .ldc = ldc,
+    };
+    const workers = @min(@max(n_threads, 1), thread_pool.MaxWorkers);
+    if (workers > 1 and batch > 1 and batch * m * n * k >= 65_536) {
+        thread_pool.parallelFor(batch, 1, workers, @ptrCast(&ctx), runBatch);
+    } else {
+        for (0..batch) |bi| runBatch(@ptrCast(&ctx), bi);
+    }
+}
+
+/// 4-row unrolled SIMD FP32 matrix-vector multiply: `y[0..m] = A[m, n] @ x[0..n]`.
+pub fn matvec(m: usize, n: usize, a: []const f32, x: []const f32, y: []f32) void {
+    var i: usize = 0;
+    while (i + 4 <= m) : (i += 4) {
+        const r0 = a[(i + 0) * n .. (i + 1) * n];
+        const r1 = a[(i + 1) * n .. (i + 2) * n];
+        const r2 = a[(i + 2) * n .. (i + 3) * n];
+        const r3 = a[(i + 3) * n .. (i + 4) * n];
+        var v0: Vec = @splat(0.0);
+        var v1: Vec = @splat(0.0);
+        var v2: Vec = @splat(0.0);
+        var v3: Vec = @splat(0.0);
+        var j: usize = 0;
+        while (j + VecLen <= n) : (j += VecLen) {
+            const xv: Vec = x[j..][0..VecLen].*;
+            v0 = @mulAdd(Vec, r0[j..][0..VecLen].*, xv, v0);
+            v1 = @mulAdd(Vec, r1[j..][0..VecLen].*, xv, v1);
+            v2 = @mulAdd(Vec, r2[j..][0..VecLen].*, xv, v2);
+            v3 = @mulAdd(Vec, r3[j..][0..VecLen].*, xv, v3);
+        }
+        var s0 = @reduce(.Add, v0);
+        var s1 = @reduce(.Add, v1);
+        var s2 = @reduce(.Add, v2);
+        var s3 = @reduce(.Add, v3);
+        while (j < n) : (j += 1) {
+            const xv = x[j];
+            s0 += r0[j] * xv;
+            s1 += r1[j] * xv;
+            s2 += r2[j] * xv;
+            s3 += r3[j] * xv;
+        }
+        y[i + 0] = s0;
+        y[i + 1] = s1;
+        y[i + 2] = s2;
+        y[i + 3] = s3;
+    }
+    while (i < m) : (i += 1) {
+        const row = a[i * n .. (i + 1) * n];
+        var v: Vec = @splat(0.0);
+        var j: usize = 0;
+        while (j + VecLen <= n) : (j += VecLen) {
+            v = @mulAdd(Vec, row[j..][0..VecLen].*, x[j..][0..VecLen].*, v);
+        }
+        var s = @reduce(.Add, v);
+        while (j < n) : (j += 1) s += row[j] * x[j];
+        y[i] = s;
+    }
+}
+
 fn sgemmNN(m: usize, n: usize, k: usize, alpha: f32, a: []const f32, lda: usize, b: []const f32, ldb: usize, c: []f32, ldc: usize) void {
     const BM: usize = 64;
     const BK: usize = 128;
@@ -1105,6 +1241,32 @@ test "sgemm NN, NT, TN, TT with alpha and beta matches scalar reference" {
         const ldb = if (pair[1]) K else N;
         sgemm(pair[0], pair[1], M, N, K, alpha, a_buf, lda, b_buf, ldb, beta, &c, N);
         for (ref, c) |want, got| try std.testing.expectApproxEqAbs(want, got, 1e-4);
+    }
+
+    // Batched SGEMM (2 batches) & 4-row SIMD matvec
+    var a_bat: [2 * M * K]f32 = undefined;
+    var b_bat: [2 * K * N]f32 = undefined;
+    var c_bat: [2 * M * N]f32 = undefined;
+    @memcpy(a_bat[0 .. M * K], &a_nn);
+    @memcpy(a_bat[M * K ..], &a_nn);
+    @memcpy(b_bat[0 .. K * N], &b_nn);
+    @memcpy(b_bat[K * N ..], &b_nn);
+    @memcpy(c_bat[0 .. M * N], &c_init);
+    @memcpy(c_bat[M * N ..], &c_init);
+    sgemmBatched(false, false, 2, M, N, K, alpha, &a_bat, M * K, K, &b_bat, K * N, N, beta, &c_bat, M * N, N, 2);
+    for (0..M * N) |idx| {
+        try std.testing.expectApproxEqAbs(ref[idx], c_bat[idx], 1e-4);
+        try std.testing.expectApproxEqAbs(ref[idx], c_bat[M * N + idx], 1e-4);
+    }
+
+    var mv_out: [M]f32 = undefined;
+    var x_vec: [K]f32 = undefined;
+    for (0..K) |p| x_vec[p] = b_nn[p * N]; // column 0 of b_nn
+    matvec(M, K, &a_nn, &x_vec, &mv_out);
+    for (0..M) |i| {
+        var s: f32 = 0.0;
+        for (0..K) |p| s += a_nn[i * K + p] * x_vec[p];
+        try std.testing.expectApproxEqAbs(s, mv_out[i], 1e-4);
     }
 }
 
