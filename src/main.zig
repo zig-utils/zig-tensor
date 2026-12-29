@@ -107,6 +107,28 @@ pub fn main(init: std.process.Init) !void {
                     }
                 }
             },
+            .npy => {
+                const parsed = try tensor.formats.npy.parse(bytes[0..n]);
+                if (json_out) {
+                    try out.print("{{\"file\":\"{s}\",\"format\":\"npy\",\"npy_version\":\"{d}.{d}\",\"dtype\":\"{s}\",\"bytes\":{d},\"params\":{d},\"shape\":[", .{
+                        path, parsed.major, parsed.minor, @tagName(parsed.dtype), n, parsed.numel(),
+                    });
+                    for (parsed.shapeSlice(), 0..) |d, di| {
+                        if (di > 0) try out.writeAll(",");
+                        try out.print("{d}", .{d});
+                    }
+                    try out.writeAll("]}\n");
+                } else {
+                    try out.print("file: {s}\nformat: npy\nnpy_version: {d}.{d}\ndtype: {s}\nbytes: {d}\nparams: {d}\nshape: [", .{
+                        path, parsed.major, parsed.minor, @tagName(parsed.dtype), n, parsed.numel(),
+                    });
+                    for (parsed.shapeSlice(), 0..) |d, di| {
+                        if (di > 0) try out.writeAll(", ");
+                        try out.print("{d}", .{d});
+                    }
+                    try out.writeAll("]\n");
+                }
+            },
             else => {
                 if (json_out) {
                     try out.print("{{\"file\":\"{s}\",\"format\":\"{s}\",\"bytes\":{d}}}\n", .{ path, @tagName(fmt), n });
@@ -128,7 +150,7 @@ pub fn main(init: std.process.Init) !void {
             if ((std.mem.eql(u8, args[ai], "--type") or std.mem.eql(u8, args[ai], "-t")) and ai + 1 < args.len) {
                 ai += 1;
                 target_qtype = parseQuantArg(args[ai]) catch {
-                    try out.print("unsupported --type '{s}' (use q8_0, q6_k, q5_1, q5_0, q4_k, q4_1, q4_0, f16, bf16, f32)\n", .{args[ai]});
+                    try out.print("unsupported --type '{s}' (use q8_0, q6_k, q5_k, q5_1, q5_0, q4_k, q4_1, q4_0, f16, bf16, f32)\n", .{args[ai]});
                     try out.flush();
                     return error.UnsupportedQuantType;
                 };
@@ -245,6 +267,13 @@ pub fn main(init: std.process.Init) !void {
                     }
                 }
             },
+            .npy => {
+                const parsed = try tensor.formats.npy.parse(bytes[0..n]);
+                const vals = try parsed.readF32Alloc(arena);
+                if (stats.accumulate(vals)) {
+                    try out.print("INVALID (NaN/Inf): {s}\n", .{path});
+                }
+            },
             else => {
                 try out.print("unsupported or corrupt model header: {s}\n", .{path});
                 try out.flush();
@@ -321,6 +350,34 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
+    if (std.mem.eql(u8, cmd, "convert") and args.len >= 4) {
+        const in_path = args[2];
+        const out_path = args[3];
+        var target_dtype: tensor.QuantType = .f32;
+        var ai: usize = 4;
+        while (ai < args.len) : (ai += 1) {
+            if ((std.mem.eql(u8, args[ai], "--dtype") or std.mem.eql(u8, args[ai], "-d")) and ai + 1 < args.len) {
+                ai += 1;
+                target_dtype = parseDenseDtypeArg(args[ai]) catch {
+                    try out.print("unsupported --dtype '{s}' (use f32, f16, or bf16)\n", .{args[ai]});
+                    try out.flush();
+                    return error.UnsupportedQuantType;
+                };
+            }
+        }
+        const in_bytes = try readModelFile(io, arena, in_path);
+        const st_bytes = try convertToSafetensorsBytes(arena, in_bytes, target_dtype);
+        if (std.fs.path.dirname(out_path)) |dir| {
+            if (dir.len > 0) std.Io.Dir.cwd().createDirPath(io, dir) catch {};
+        }
+        const out_file = try std.Io.Dir.cwd().createFile(io, out_path, .{ .truncate = true });
+        defer out_file.close(io);
+        try out_file.writeStreamingAll(io, st_bytes);
+        try out.print("converted {s} -> {s} ({s}, {d} bytes)\n", .{ in_path, out_path, @tagName(target_dtype), st_bytes.len });
+        try out.flush();
+        return;
+    }
+
     try printUsage(out);
     try out.flush();
 }
@@ -389,6 +446,12 @@ fn loadTensorMap(allocator: std.mem.Allocator, bytes: []const u8) !std.StringHas
             }
             parsed.deinit();
         },
+        .npy => {
+            const parsed = try tensor.formats.npy.parse(bytes);
+            const name = try allocator.dupe(u8, "tensor");
+            const vals = try parsed.readF32Alloc(allocator);
+            try map.put(name, vals);
+        },
         else => return error.InvalidModel,
     }
     return map;
@@ -423,9 +486,85 @@ fn printUsage(out: anytype) !void {
         \\  inspect <model> [--tensors|-v] [--json]
         \\  validate <model>
         \\  diff <model_a> <model_b>
-        \\  quantize <in.safetensors|in.gguf> <out.gguf> [--type q8_0|q6_k|q5_1|q5_0|q4_k|q4_1|q4_0|f16|bf16|f32]
+        \\  convert <in.gguf|in.safetensors|in.npy> <out.safetensors> [--dtype f32|f16|bf16]
+        \\  quantize <in.safetensors|in.gguf> <out.gguf> [--type q8_0|q6_k|q5_k|q5_1|q5_0|q4_k|q4_1|q4_0|f16|bf16|f32]
         \\
     , .{});
+}
+
+fn parseDenseDtypeArg(s: []const u8) !tensor.QuantType {
+    if (std.mem.eql(u8, s, "f32")) return .f32;
+    if (std.mem.eql(u8, s, "f16")) return .f16;
+    if (std.mem.eql(u8, s, "bf16")) return .bf16;
+    return error.UnsupportedQuantType;
+}
+
+fn encodeDenseBytes(allocator: std.mem.Allocator, vals: []const f32, dtype: tensor.QuantType) ![]u8 {
+    const out = try allocator.alloc(u8, vals.len * dtype.blockBytes());
+    try tensor.quant.quantizeRow(dtype, vals, out);
+    return out;
+}
+
+fn convertToSafetensorsBytes(allocator: std.mem.Allocator, in_bytes: []const u8, dtype: tensor.QuantType) ![]u8 {
+    var tensors: std.ArrayList(tensor.formats.safetensors.WriteTensor) = .empty;
+    var meta: std.ArrayList(tensor.formats.safetensors.MetaKV) = .empty;
+    try meta.append(allocator, .{ .key = "converter", .value = "zig-tensor" });
+
+    switch (tensor.formats.ggml.detectFormat(in_bytes)) {
+        .safetensors => {
+            var parsed = try tensor.formats.safetensors.parseHeader(allocator, in_bytes);
+            defer parsed.deinit(allocator);
+            var mit = parsed.metadata.iterator();
+            while (mit.next()) |kv| {
+                if (std.mem.eql(u8, kv.key_ptr.*, "converter")) continue;
+                try meta.append(allocator, .{ .key = try allocator.dupe(u8, kv.key_ptr.*), .value = try allocator.dupe(u8, kv.value_ptr.*) });
+            }
+            var tit = parsed.entries.iterator();
+            while (tit.next()) |kv| {
+                const e = kv.value_ptr.*;
+                const vals = try parsed.readF32Alloc(allocator, e.name);
+                defer allocator.free(vals);
+                try tensors.append(allocator, .{
+                    .name = try allocator.dupe(u8, e.name),
+                    .dtype = dtype,
+                    .shape = try allocator.dupe(usize, e.shape),
+                    .data = try encodeDenseBytes(allocator, vals, dtype),
+                });
+            }
+        },
+        .gguf => {
+            var parsed = try tensor.formats.gguf.parse(allocator, in_bytes);
+            defer parsed.deinit();
+            var tit = parsed.tensors.iterator();
+            while (tit.next()) |kv| {
+                const info = kv.value_ptr.*;
+                const vals = try parsed.readF32Alloc(allocator, info.name);
+                defer allocator.free(vals);
+                // Reverse GGML innermost-first dims back to PyTorch row-major shape
+                const shape = try allocator.alloc(usize, info.n_dims);
+                for (0..info.n_dims) |d| shape[d] = info.ne[info.n_dims - 1 - d];
+                try tensors.append(allocator, .{
+                    .name = try allocator.dupe(u8, info.name),
+                    .dtype = dtype,
+                    .shape = shape,
+                    .data = try encodeDenseBytes(allocator, vals, dtype),
+                });
+            }
+        },
+        .npy => {
+            const parsed = try tensor.formats.npy.parse(in_bytes);
+            const vals = try parsed.readF32Alloc(allocator);
+            defer allocator.free(vals);
+            try tensors.append(allocator, .{
+                .name = "tensor",
+                .dtype = dtype,
+                .shape = try allocator.dupe(usize, parsed.shapeSlice()),
+                .data = try encodeDenseBytes(allocator, vals, dtype),
+            });
+        },
+        else => return error.InvalidModel,
+    }
+    return tensor.formats.safetensors.writeToBytes(allocator, tensors.items, meta.items);
 }
 
 fn shouldBlockQuantize(name: []const u8, n_dims: usize, cols: usize, qtype: tensor.QuantType) bool {
@@ -444,7 +583,7 @@ fn quantizeTensorPayload(
     const cols = ne[0];
     const rows = if (cols > 0) f32_vals.len / cols else 0;
     const qtype: tensor.QuantType = switch (target_qtype) {
-        .q8_0, .q6_k, .q5_1, .q5_0, .q4_k, .q4_1, .q4_0 => if (shouldBlockQuantize(name, ne.len, cols, target_qtype)) target_qtype else .f32,
+        .q8_0, .q6_k, .q5_k, .q5_1, .q5_0, .q4_k, .q4_1, .q4_0 => if (shouldBlockQuantize(name, ne.len, cols, target_qtype)) target_qtype else .f32,
         .f16, .bf16 => if (ne.len >= 2) target_qtype else .f32,
         else => .f32,
     };
@@ -464,6 +603,7 @@ fn quantizeTensorPayload(
 fn parseQuantArg(s: []const u8) !tensor.QuantType {
     if (std.mem.eql(u8, s, "q8_0") or std.mem.eql(u8, s, "q8")) return .q8_0;
     if (std.mem.eql(u8, s, "q6_k") or std.mem.eql(u8, s, "q6k")) return .q6_k;
+    if (std.mem.eql(u8, s, "q5_k") or std.mem.eql(u8, s, "q5k") or std.mem.eql(u8, s, "q5_k_m")) return .q5_k;
     if (std.mem.eql(u8, s, "q5_1")) return .q5_1;
     if (std.mem.eql(u8, s, "q5_0") or std.mem.eql(u8, s, "q5")) return .q5_0;
     if (std.mem.eql(u8, s, "q4_k") or std.mem.eql(u8, s, "q4k") or std.mem.eql(u8, s, "q4_k_m")) return .q4_k;
@@ -475,9 +615,10 @@ fn parseQuantArg(s: []const u8) !tensor.QuantType {
     return error.UnsupportedQuantType;
 }
 
-test "parseQuantArg, shouldBlockQuantize, ValidateStats, and computeTensorDiff" {
+test "parseQuantArg, shouldBlockQuantize, ValidateStats, computeTensorDiff, and convert" {
     try std.testing.expectEqual(tensor.QuantType.q8_0, try parseQuantArg("q8"));
     try std.testing.expectEqual(tensor.QuantType.q6_k, try parseQuantArg("q6_k"));
+    try std.testing.expectEqual(tensor.QuantType.q5_k, try parseQuantArg("q5_k_m"));
     try std.testing.expectEqual(tensor.QuantType.q5_1, try parseQuantArg("q5_1"));
     try std.testing.expectEqual(tensor.QuantType.q5_0, try parseQuantArg("q5"));
     try std.testing.expectEqual(tensor.QuantType.q4_k, try parseQuantArg("q4_k_m"));
@@ -485,9 +626,12 @@ test "parseQuantArg, shouldBlockQuantize, ValidateStats, and computeTensorDiff" 
     try std.testing.expectEqual(tensor.QuantType.q4_0, try parseQuantArg("q4_0"));
     try std.testing.expectEqual(tensor.QuantType.bf16, try parseQuantArg("bf16"));
     try std.testing.expectError(error.UnsupportedQuantType, parseQuantArg("nope"));
+    try std.testing.expectEqual(tensor.QuantType.f16, try parseDenseDtypeArg("f16"));
+    try std.testing.expectError(error.UnsupportedQuantType, parseDenseDtypeArg("q8_0"));
 
     try std.testing.expect(shouldBlockQuantize("encoder.proj.weight", 2, 64, .q8_0));
     try std.testing.expect(shouldBlockQuantize("encoder.proj.weight", 2, 256, .q4_k));
+    try std.testing.expect(shouldBlockQuantize("encoder.proj.weight", 2, 256, .q5_k));
     try std.testing.expect(!shouldBlockQuantize("encoder.proj.weight", 2, 128, .q4_k));
     try std.testing.expect(!shouldBlockQuantize("encoder.proj.bias", 2, 64, .q8_0));
     try std.testing.expect(!shouldBlockQuantize("encoder.layernorm.weight", 2, 64, .q8_0));
@@ -507,4 +651,17 @@ test "parseQuantArg, shouldBlockQuantize, ValidateStats, and computeTensorDiff" 
     const d = computeTensorDiff(&.{ 1.0, 2.0, 3.0, 4.0 }, &.{ 1.0, 2.1, 3.0, 3.9 });
     try std.testing.expectApproxEqAbs(@as(f32, 0.1), d.max_abs, 1e-5);
     try std.testing.expect(d.cosine > 0.999);
+
+    // End-to-end NPY -> safetensors conversion round-trip
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const aa = arena_state.allocator();
+    const vals = [_]f32{ 1.0, -2.5, 3.25, 0.5, 4.0, -1.0 };
+    const npy_bytes = try tensor.formats.npy.writeF32ToBytes(aa, &.{ 2, 3 }, &vals);
+    const st_bytes = try convertToSafetensorsBytes(aa, npy_bytes, .f16);
+    var parsed = try tensor.formats.safetensors.parseHeader(aa, st_bytes);
+    defer parsed.deinit(aa);
+    const out_vals = try parsed.readF32Alloc(aa, "tensor");
+    try std.testing.expectEqualSlices(usize, &.{ 2, 3 }, parsed.entries.get("tensor").?.shape);
+    for (vals, out_vals) |want, got| try std.testing.expectApproxEqAbs(want, got, 1e-2);
 }
