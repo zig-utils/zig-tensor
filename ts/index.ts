@@ -75,6 +75,16 @@ const symbols = {
   zt_spectral_flatness_v1: { args: [FFIType.ptr, FFIType.u64, FFIType.ptr], returns: FFIType.i32 },
   zt_pre_emphasis_inplace_v1: { args: [FFIType.ptr, FFIType.u64, FFIType.f32], returns: FFIType.i32 },
   zt_de_emphasis_inplace_v1: { args: [FFIType.ptr, FFIType.u64, FFIType.f32], returns: FFIType.i32 },
+  zt_argmax_v1: { args: [FFIType.ptr, FFIType.u64, FFIType.ptr], returns: FFIType.i32 },
+  zt_transpose_2d_v1: { args: [FFIType.ptr, FFIType.ptr, FFIType.u64, FFIType.u64], returns: FFIType.i32 },
+  zt_matvec_v1: { args: [FFIType.u64, FFIType.u64, FFIType.ptr, FFIType.ptr, FFIType.ptr], returns: FFIType.i32 },
+  zt_batch_norm_2d_inplace_v1: {
+    args: [FFIType.ptr, FFIType.u64, FFIType.u64, FFIType.ptr, FFIType.ptr, FFIType.ptr, FFIType.ptr, FFIType.f32],
+    returns: FFIType.i32,
+  },
+  zt_rms_energy_v1: { args: [FFIType.ptr, FFIType.u64, FFIType.ptr], returns: FFIType.i32 },
+  zt_zero_crossing_rate_v1: { args: [FFIType.ptr, FFIType.u64, FFIType.ptr], returns: FFIType.i32 },
+  zt_peak_normalize_inplace_v1: { args: [FFIType.ptr, FFIType.u64, FFIType.f32, FFIType.ptr], returns: FFIType.i32 },
 } as const
 
 function load() {
@@ -254,4 +264,58 @@ export function preEmphasisInplace(x: Float32Array, coeff = 0.97): Float32Array 
 export function deEmphasisInplace(x: Float32Array, coeff = 0.97): Float32Array {
   if (x.length > 0) check(lib.symbols.zt_de_emphasis_inplace_v1(ptr(x), x.length, coeff))
   return x
+}
+
+export function argmax(x: Float32Array): number {
+  if (x.length === 0) throw new TensorError(Status.invalidArgument)
+  const out = new BigUint64Array(1)
+  check(lib.symbols.zt_argmax_v1(ptr(x), x.length, ptr(out)))
+  return Number(out[0]!)
+}
+
+export function transpose2D(src: Float32Array, rows: number, cols: number, dst = new Float32Array(rows * cols)): Float32Array {
+  if (src.length < rows * cols || dst.length < rows * cols) throw new TensorError(Status.invalidArgument)
+  if (rows > 0 && cols > 0) check(lib.symbols.zt_transpose_2d_v1(ptr(src), ptr(dst), rows, cols))
+  return dst
+}
+
+export function matvec(m: number, n: number, a: Float32Array, x: Float32Array, y = new Float32Array(m)): Float32Array {
+  if (a.length < m * n || x.length < n || y.length < m) throw new TensorError(Status.invalidArgument)
+  if (m > 0) check(lib.symbols.zt_matvec_v1(m, n, ptr(a), ptr(x), ptr(y)))
+  return y
+}
+
+export function batchNorm2dInplace(
+  x: Float32Array,
+  channels: number,
+  spatial: number,
+  runningMean: Float32Array,
+  runningVar: Float32Array,
+  gamma: Float32Array | null = null,
+  beta: Float32Array | null = null,
+  eps = 1e-5,
+): Float32Array {
+  if (x.length < channels * spatial || runningMean.length < channels || runningVar.length < channels) throw new TensorError(Status.invalidArgument)
+  if (channels > 0 && spatial > 0) {
+    check(lib.symbols.zt_batch_norm_2d_inplace_v1(ptr(x), channels, spatial, ptr(runningMean), ptr(runningVar), gamma ? ptr(gamma) : null, beta ? ptr(beta) : null, eps))
+  }
+  return x
+}
+
+export function rmsEnergy(pcm: Float32Array): number {
+  const out = new Float32Array(1)
+  if (pcm.length > 0) check(lib.symbols.zt_rms_energy_v1(ptr(pcm), pcm.length, ptr(out)))
+  return out[0]!
+}
+
+export function zeroCrossingRate(pcm: Float32Array): number {
+  const out = new Float32Array(1)
+  if (pcm.length > 1) check(lib.symbols.zt_zero_crossing_rate_v1(ptr(pcm), pcm.length, ptr(out)))
+  return out[0]!
+}
+
+export function peakNormalizeInplace(pcm: Float32Array, targetPeak = 0.95): number {
+  const out = new Float32Array(1)
+  if (pcm.length > 0) check(lib.symbols.zt_peak_normalize_inplace_v1(ptr(pcm), pcm.length, targetPeak, ptr(out)))
+  return out[0]!
 }

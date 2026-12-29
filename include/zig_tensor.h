@@ -124,6 +124,22 @@ zt_status_t zt_spectral_flatness_v1(const float *mag, size_t n, float *out);
 zt_status_t zt_pre_emphasis_inplace_v1(float *x, size_t n, float coeff);
 zt_status_t zt_de_emphasis_inplace_v1(float *x, size_t n, float coeff);
 
+zt_status_t zt_argmax_v1(const float *x, size_t n, size_t *out_idx);
+zt_status_t zt_transpose_2d_v1(const float *src, float *dst, size_t rows, size_t cols);
+zt_status_t zt_matvec_v1(size_t m, size_t n, const float *a, const float *x, float *y);
+zt_status_t zt_batch_norm_2d_inplace_v1(
+    float *x,
+    size_t channels,
+    size_t spatial,
+    const float *running_mean,
+    const float *running_var,
+    const float *gamma,
+    const float *beta,
+    float eps);
+zt_status_t zt_rms_energy_v1(const float *pcm, size_t n, float *out);
+zt_status_t zt_zero_crossing_rate_v1(const float *pcm, size_t n, float *out);
+zt_status_t zt_peak_normalize_inplace_v1(float *pcm, size_t n, float target_peak, float *out_orig_peak);
+
 #ifdef __cplusplus
 }
 #endif

@@ -55,5 +55,21 @@ int main(void) {
   if (zt_de_emphasis_inplace_v1(sig, 4, 0.97f) != ZT_OK) return 21;
   if (fabsf(sig[2] - 0.8f) > 1e-4f) return 22;
 
+  size_t idx = 0;
+  if (zt_argmax_v1(sig, 4, &idx) != ZT_OK || idx != 2) return 23;
+
+  float tr[4] = {0};
+  if (zt_transpose_2d_v1(a, tr, 2, 2) != ZT_OK || fabsf(tr[1] - 3.0f) > 1e-4f) return 24;
+
+  const float vx[2] = {1.0f, 2.0f};
+  float vy[2] = {0};
+  if (zt_matvec_v1(2, 2, a, vx, vy) != ZT_OK || fabsf(vy[1] - 11.0f) > 1e-4f) return 25;
+
+  float audio[4] = {0.5f, -0.5f, 0.5f, -0.5f};
+  float rms = 0.0f, zcr = 0.0f, orig_peak = 0.0f;
+  if (zt_rms_energy_v1(audio, 4, &rms) != ZT_OK || fabsf(rms - 0.5f) > 1e-4f) return 26;
+  if (zt_zero_crossing_rate_v1(audio, 4, &zcr) != ZT_OK || fabsf(zcr - 1.0f) > 1e-4f) return 27;
+  if (zt_peak_normalize_inplace_v1(audio, 4, 1.0f, &orig_peak) != ZT_OK || fabsf(orig_peak - 0.5f) > 1e-4f) return 28;
+
   return 0;
 }

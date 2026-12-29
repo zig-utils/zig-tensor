@@ -1,6 +1,8 @@
 import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'bun:test'
 import {
+  argmax,
+  batchNorm2dInplace,
   capabilities,
   cosineSimilarity,
   deEmphasisInplace,
@@ -10,17 +12,22 @@ import {
   layerNorm,
   leakyReluInplace,
   logSoftmaxInplace,
+  matvec,
+  peakNormalizeInplace,
   preEmphasisInplace,
   quantizeRow,
   QuantType,
+  rmsEnergy,
   rmsNorm,
   sgemm,
   sgemmEx,
   siluInplace,
   softmaxInplace,
   spectralFlatness,
+  transpose2D,
   vecDot,
   version,
+  zeroCrossingRate,
 } from './index'
 
 const pkgVersion = (JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as { version: string }).version
@@ -81,15 +88,34 @@ describe('zig-tensor Bun FFI', () => {
     expect(dq[10]!).toBeCloseTo(1.0, 1)
     const dot = vecDot(QuantType.q8_0, q, row)
     expect(dot).toBeGreaterThan(100)
+
+    const row256 = Float32Array.from({ length: 256 }, (_, i) => Math.sin(i * 0.1))
+    const q4k = quantizeRow(QuantType.q4_k, row256)
+    expect(q4k.length).toBe(144)
+    const dq4k = dequantizeRow(QuantType.q4_k, q4k, 256)
+    expect(dq4k[10]!).toBeCloseTo(row256[10]!, 1)
   })
 
-  it('computes cosine similarity and audio DSP primitives', () => {
+  it('computes cosine similarity, matrix utilities, BatchNorm2d, and audio DSP primitives', () => {
     const a = new Float32Array([1, 2, 3, 4])
     expect(cosineSimilarity(a, a)).toBeCloseTo(1, 5)
+    expect(argmax(new Float32Array([-1, 5, 2, 3]))).toBe(1)
+    expect(Array.from(transpose2D(a, 2, 2))).toEqual([1, 3, 2, 4])
+    expect(Array.from(matvec(2, 2, a, new Float32Array([1, 2])))).toEqual([5, 11])
+
+    const bn = batchNorm2dInplace(new Float32Array([1, 3, 5, 7]), 1, 4, new Float32Array([4]), new Float32Array([4]), new Float32Array([2]), new Float32Array([0]), 0)
+    expect(bn[0]!).toBeCloseTo(-3, 5)
+
     expect(spectralFlatness(new Float32Array([1, 1, 1, 1]))).toBeGreaterThan(0.99)
     const sig = new Float32Array([0.2, -0.5, 0.8, 0.1])
     preEmphasisInplace(sig, 0.97)
     deEmphasisInplace(sig, 0.97)
     expect(sig[2]!).toBeCloseTo(0.8, 4)
+
+    const audio = new Float32Array([0.5, -0.5, 0.5, -0.5])
+    expect(rmsEnergy(audio)).toBeCloseTo(0.5, 5)
+    expect(zeroCrossingRate(audio)).toBeCloseTo(1, 5)
+    expect(peakNormalizeInplace(audio, 1.0)).toBeCloseTo(0.5, 5)
+    expect(audio[0]!).toBeCloseTo(1, 5)
   })
 })

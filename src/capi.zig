@@ -275,6 +275,91 @@ export fn zt_de_emphasis_inplace_v1(x: ?[*]f32, n: usize, coeff: f32) Status {
     return .ok;
 }
 
+export fn zt_argmax_v1(x: ?[*]const f32, n: usize, out_idx: ?*usize) Status {
+    const op = out_idx orelse return .invalid_argument;
+    if (n == 0) return .invalid_argument;
+    const xp = x orelse return .invalid_argument;
+    op.* = tensor.sampling.argmax(xp[0..n]);
+    return .ok;
+}
+
+export fn zt_transpose_2d_v1(src: ?[*]const f32, dst: ?[*]f32, rows: usize, cols: usize) Status {
+    if (rows == 0 or cols == 0) return .ok;
+    const sp = src orelse return .invalid_argument;
+    const dp = dst orelse return .invalid_argument;
+    const total = std.math.mul(usize, rows, cols) catch return .invalid_argument;
+    tensor.ops.transpose2D(sp[0..total], dp[0..total], rows, cols);
+    return .ok;
+}
+
+export fn zt_matvec_v1(m: usize, n: usize, a: ?[*]const f32, x: ?[*]const f32, y: ?[*]f32) Status {
+    if (m == 0) return .ok;
+    const yp = y orelse return .invalid_argument;
+    if (n == 0) {
+        @memset(yp[0..m], 0.0);
+        return .ok;
+    }
+    const ap = a orelse return .invalid_argument;
+    const xp = x orelse return .invalid_argument;
+    const a_len = std.math.mul(usize, m, n) catch return .invalid_argument;
+    tensor.gemm.matvec(m, n, ap[0..a_len], xp[0..n], yp[0..m]);
+    return .ok;
+}
+
+export fn zt_batch_norm_2d_inplace_v1(
+    x: ?[*]f32,
+    channels: usize,
+    spatial: usize,
+    running_mean: ?[*]const f32,
+    running_var: ?[*]const f32,
+    gamma: ?[*]const f32,
+    beta: ?[*]const f32,
+    eps: f32,
+) Status {
+    if (channels == 0 or spatial == 0) return .ok;
+    const xp = x orelse return .invalid_argument;
+    const mp = running_mean orelse return .invalid_argument;
+    const vp = running_var orelse return .invalid_argument;
+    const total = std.math.mul(usize, channels, spatial) catch return .invalid_argument;
+    const g_opt: ?[]const f32 = if (gamma) |gp| gp[0..channels] else null;
+    const b_opt: ?[]const f32 = if (beta) |bp| bp[0..channels] else null;
+    tensor.conv2d.batchNorm2dInplace(xp[0..total], channels, spatial, mp[0..channels], vp[0..channels], g_opt, b_opt, eps);
+    return .ok;
+}
+
+export fn zt_rms_energy_v1(pcm: ?[*]const f32, n: usize, out: ?*f32) Status {
+    const op = out orelse return .invalid_argument;
+    if (n == 0) {
+        op.* = 0.0;
+        return .ok;
+    }
+    const pp = pcm orelse return .invalid_argument;
+    op.* = tensor.spectral.rmsEnergy(pp[0..n]);
+    return .ok;
+}
+
+export fn zt_zero_crossing_rate_v1(pcm: ?[*]const f32, n: usize, out: ?*f32) Status {
+    const op = out orelse return .invalid_argument;
+    if (n <= 1) {
+        op.* = 0.0;
+        return .ok;
+    }
+    const pp = pcm orelse return .invalid_argument;
+    op.* = tensor.spectral.zeroCrossingRate(pp[0..n]);
+    return .ok;
+}
+
+export fn zt_peak_normalize_inplace_v1(pcm: ?[*]f32, n: usize, target_peak: f32, out_orig_peak: ?*f32) Status {
+    if (n == 0) {
+        if (out_orig_peak) |op| op.* = 0.0;
+        return .ok;
+    }
+    const pp = pcm orelse return .invalid_argument;
+    const peak = tensor.spectral.peakNormalizeInplace(pp[0..n], target_peak);
+    if (out_orig_peak) |op| op.* = peak;
+    return .ok;
+}
+
 test "C ABI capabilities, format detection, SGEMM, norms, quant, and DSP" {
     try std.testing.expect(zt_version_v1() >= 100);
     var caps = Capabilities{ .size = @sizeOf(Capabilities), .use_accelerate = 0, .use_metal = 0, .cpu_variant = 0, ._pad0 = 0, .max_workers = 0 };
@@ -337,4 +422,34 @@ test "C ABI capabilities, format detection, SGEMM, norms, quant, and DSP" {
     try std.testing.expectEqual(Status.ok, zt_pre_emphasis_inplace_v1(&sig, sig.len, 0.97));
     try std.testing.expectEqual(Status.ok, zt_de_emphasis_inplace_v1(&sig, sig.len, 0.97));
     for (orig, sig) |want, got| try std.testing.expectApproxEqAbs(want, got, 1e-5);
+
+    // Argmax, transpose2D, matvec, BatchNorm2d, RMS/ZCR/peakNormalize, and Q4_K quant
+    var arg_i: usize = 0;
+    try std.testing.expectEqual(Status.ok, zt_argmax_v1(&orig, orig.len, &arg_i));
+    try std.testing.expectEqual(@as(usize, 2), arg_i);
+
+    var tr_out: [4]f32 = undefined;
+    try std.testing.expectEqual(Status.ok, zt_transpose_2d_v1(&a, &tr_out, 2, 2));
+    try std.testing.expectEqualSlices(f32, &.{ 1, 3, 2, 4 }, &tr_out);
+
+    var mv_y: [2]f32 = undefined;
+    try std.testing.expectEqual(Status.ok, zt_matvec_v1(2, 2, &a, &.{ 1, 2 }, &mv_y));
+    try std.testing.expectApproxEqAbs(@as(f32, 5.0), mv_y[0], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 11.0), mv_y[1], 1e-5);
+
+    var bn = [_]f32{ 1, 3, 5, 7 };
+    try std.testing.expectEqual(Status.ok, zt_batch_norm_2d_inplace_v1(&bn, 1, 4, &.{4.0}, &.{4.0}, &.{2.0}, &.{0.0}, 0.0));
+    try std.testing.expectApproxEqAbs(@as(f32, -3.0), bn[0], 1e-5);
+
+    var rms_v: f32 = 0.0;
+    var zcr_v: f32 = 0.0;
+    var peak_v: f32 = 0.0;
+    var audio = [_]f32{ 0.5, -0.5, 0.5, -0.5 };
+    try std.testing.expectEqual(Status.ok, zt_rms_energy_v1(&audio, audio.len, &rms_v));
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), rms_v, 1e-5);
+    try std.testing.expectEqual(Status.ok, zt_zero_crossing_rate_v1(&audio, audio.len, &zcr_v));
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), zcr_v, 1e-5);
+    try std.testing.expectEqual(Status.ok, zt_peak_normalize_inplace_v1(&audio, audio.len, 1.0, &peak_v));
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), peak_v, 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), audio[0], 1e-5);
 }
