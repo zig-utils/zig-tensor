@@ -211,6 +211,21 @@ pub const WeightMatrix = struct {
         return .{ .rows = rows, .cols = cols, .qtype = .f32, .bytes = buf, .owned = true };
     }
 
+    /// Quantize a dense FP32 `[rows, cols]` matrix directly into `qtype`.
+    pub fn fromQuantized(allocator: std.mem.Allocator, rows: usize, cols: usize, src: []const f32, qtype: QuantType) !WeightMatrix {
+        const n = try std.math.mul(usize, rows, cols);
+        if (src.len < n) return error.InvalidArgument;
+        if (cols % qtype.blockElements() != 0) return error.InvalidArgument;
+        const rb = qtype.rowBytes(cols);
+        const total_bytes = try std.math.mul(usize, rows, rb);
+        const buf = try allocator.alloc(u8, total_bytes);
+        errdefer allocator.free(buf);
+        for (0..rows) |r| {
+            try quant.quantizeRow(qtype, src[r * cols .. (r + 1) * cols], buf[r * rb .. (r + 1) * rb]);
+        }
+        return .{ .rows = rows, .cols = cols, .qtype = qtype, .bytes = buf, .owned = true };
+    }
+
     pub fn deinit(self: *WeightMatrix, allocator: std.mem.Allocator) void {
         if (self.pack) |p| p.destroy(allocator);
         if (self.gpu) |gpu| gpu.destroy(allocator);
@@ -295,4 +310,12 @@ test "WeightMatrix fromF32 validation and round-trip" {
     defer lora.deinit(a);
     for (lora.b) |v| try std.testing.expectEqual(@as(f32, 0.0), v);
     for (lora.a) |v| try std.testing.expect(std.math.isFinite(v));
+
+    var qrow: [64]f32 = undefined;
+    for (&qrow, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast(i)) - 32)) * 0.1;
+    var wq = try WeightMatrix.fromQuantized(a, 2, 32, &qrow, .q8_0);
+    defer wq.deinit(a);
+    const dq = try wq.toF32Alloc(a);
+    defer a.free(dq);
+    for (qrow, dq) |want, got| try std.testing.expectApproxEqAbs(want, got, 0.05);
 }
