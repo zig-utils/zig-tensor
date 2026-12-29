@@ -19,7 +19,82 @@ pub const SamplingConfig = struct {
     min_p: f32 = 0.0,
     /// Repetition penalty (`> 1.0` discourages repeats; `1.0` disables).
     repetition_penalty: f32 = 1.0,
+    /// OpenAI-style presence penalty subtracted once per unique recent token (`0.0` disables).
+    presence_penalty: f32 = 0.0,
+    /// OpenAI-style frequency penalty subtracted per occurrence in recent tokens (`0.0` disables).
+    frequency_penalty: f32 = 0.0,
 };
+
+pub const LogitBias = struct {
+    token_id: u32,
+    bias: f32,
+};
+
+/// Add per-token biases to `logits` in-place (e.g. ban EOS or suppress special tokens).
+pub fn applyLogitBias(logits: []f32, biases: []const LogitBias) void {
+    for (biases) |b| {
+        if (b.token_id < logits.len) logits[b.token_id] += b.bias;
+    }
+}
+
+/// Apply OpenAI-style presence and frequency penalties in-place for tokens in `recent_tokens`:
+/// `logits[t] -= presence_penalty + frequency_penalty * count(t)`.
+pub fn applyPresenceFrequencyPenalty(
+    logits: []f32,
+    recent_tokens: []const u32,
+    presence_penalty: f32,
+    frequency_penalty: f32,
+) void {
+    if ((presence_penalty == 0.0 and frequency_penalty == 0.0) or recent_tokens.len == 0) return;
+    for (recent_tokens, 0..) |tok, idx| {
+        if (tok >= logits.len) continue;
+        var seen = false;
+        for (recent_tokens[0..idx]) |prev| {
+            if (prev == tok) {
+                seen = true;
+                break;
+            }
+        }
+        if (seen) continue;
+        var count: usize = 1;
+        for (recent_tokens[idx + 1 ..]) |nxt| {
+            if (nxt == tok) count += 1;
+        }
+        logits[tok] -= presence_penalty + frequency_penalty * @as(f32, @floatFromInt(count));
+    }
+}
+
+/// Numerically-stable, zero-allocation Shannon entropy `H(softmax(logits))` in nats.
+/// Returns `0.0` for deterministic / empty distributions and `ln(V)` for uniform distributions.
+pub fn softmaxEntropy(logits: []const f32) f32 {
+    if (logits.len <= 1) return 0.0;
+    var max_v: f32 = -math.inf(f32);
+    for (logits) |v| {
+        if (math.isFinite(v) and v > max_v) max_v = v;
+    }
+    if (!math.isFinite(max_v)) return 0.0;
+    var sum_exp: f64 = 0.0;
+    var weighted: f64 = 0.0;
+    for (logits) |v| {
+        if (!math.isFinite(v)) continue;
+        const d: f64 = @as(f64, v) - @as(f64, max_v);
+        const e = @exp(d);
+        sum_exp += e;
+        weighted += e * d;
+    }
+    if (sum_exp <= 0.0 or !math.isFinite(sum_exp)) return 0.0;
+    const h = @log(sum_exp) - weighted / sum_exp;
+    return @floatCast(@max(0.0, h));
+}
+
+/// Perplexity `exp(-mean(log_probs))` from natural-log token probabilities.
+pub fn perplexityFromLogProbs(log_probs: []const f32) f32 {
+    if (log_probs.len == 0) return 1.0;
+    var sum: f64 = 0.0;
+    for (log_probs) |lp| sum += lp;
+    const mean_nll = -sum / @as(f64, @floatFromInt(log_probs.len));
+    return @floatCast(@exp(mean_nll));
+}
 
 /// Return the index of the maximum finite value in `logits` (or `0` if empty/all-NaN).
 pub fn argmax(logits: []const f32) usize {
@@ -105,6 +180,7 @@ pub fn sampleToken(
 ) !usize {
     if (logits.len == 0) return error.InvalidArgument;
     applyRepetitionPenalty(logits, recent_tokens, cfg.repetition_penalty);
+    applyPresenceFrequencyPenalty(logits, recent_tokens, cfg.presence_penalty, cfg.frequency_penalty);
 
     // Greedy fast path (zero heap allocation!)
     if (cfg.temperature <= 0.0 or cfg.top_k == 1) {
@@ -198,4 +274,30 @@ test "argmax, topKIndices, repetition penalty, and top-k/top-p/min-p sampling" {
         const id = try sampleToken(a, &l_tk, .{ .temperature = 1.0, .top_k = 2, .top_p = 0.95, .min_p = 0.05 }, &.{}, prng.random());
         try std.testing.expect(id == 3 or id == 1);
     }
+}
+
+test "applyLogitBias, presence/frequency penalty, softmaxEntropy, and perplexity" {
+    // Logit bias
+    var l = [_]f32{ 1.0, 2.0, 3.0, 4.0 };
+    applyLogitBias(&l, &.{ .{ .token_id = 0, .bias = 10.0 }, .{ .token_id = 3, .bias = -100.0 }, .{ .token_id = 99, .bias = 5.0 } });
+    try std.testing.expectEqual(@as(usize, 0), argmax(&l));
+    try std.testing.expectApproxEqAbs(@as(f32, -96.0), l[3], 1e-6);
+
+    // Presence + frequency penalty
+    var pf = [_]f32{ 5.0, 5.0, 5.0 };
+    applyPresenceFrequencyPenalty(&pf, &.{ 0, 1, 0, 0 }, 0.5, 0.25);
+    // token 0: -(0.5 + 3*0.25) = -1.25 -> 3.75; token 1: -(0.5 + 1*0.25) = -0.75 -> 4.25; token 2: unchanged
+    try std.testing.expectApproxEqAbs(@as(f32, 3.75), pf[0], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 4.25), pf[1], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 5.0), pf[2], 1e-6);
+
+    // Softmax entropy: uniform over 4 tokens = ln(4); peaked = ~0
+    const unif = [_]f32{ 100.0, 100.0, 100.0, 100.0 };
+    try std.testing.expectApproxEqAbs(@log(@as(f32, 4.0)), softmaxEntropy(&unif), 1e-5);
+    const peaked = [_]f32{ 50.0, -50.0, -50.0, -50.0 };
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), softmaxEntropy(&peaked), 1e-5);
+
+    // Perplexity: uniform 1/4 prob (log_prob = -ln(4)) -> perplexity = 4.0
+    const lps = [_]f32{ -@log(@as(f32, 4.0)), -@log(@as(f32, 4.0)), -@log(@as(f32, 4.0)) };
+    try std.testing.expectApproxEqAbs(@as(f32, 4.0), perplexityFromLogProbs(&lps), 1e-4);
 }
