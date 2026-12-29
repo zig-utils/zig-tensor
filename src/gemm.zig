@@ -1114,6 +1114,94 @@ fn applyLoraResidual(m: usize, w: *const WeightMatrix, x: []const f32, y: []f32)
     }
 }
 
+/// Reverse-mode backward pass for a linear + LoRA layer `Y = X @ W^T + scale * (X @ A^T) @ B^T`.
+/// Accumulates (`+=`) gradients into whichever of `grad_a` (`[r, k]`), `grad_b` (`[n, r]`),
+/// and `grad_x` (`[m, k]`) are non-null. Supports both dense FP32 and quantized base `W` (QLoRA).
+pub fn loraBackward(
+    allocator: std.mem.Allocator,
+    m: usize,
+    w: *const WeightMatrix,
+    x: []const f32,
+    dy: []const f32,
+    grad_a: ?[]f32,
+    grad_b: ?[]f32,
+    grad_x: ?[]f32,
+) !void {
+    if (m == 0) return;
+    const n = w.rows;
+    const k = w.cols;
+    std.debug.assert(x.len >= m * k and dy.len >= m * n);
+
+    if (w.lora) |lora| {
+        const r = lora.rank;
+        const need_h = grad_b != null;
+        const need_dh = grad_a != null or grad_x != null;
+        if (need_h or need_dh) {
+            const mr = try std.math.mul(usize, m, r);
+            var stack_buf: [2048]f32 = undefined;
+            const total_tmp = (if (need_h) mr else 0) + (if (need_dh) mr else 0);
+            const heap_buf: ?[]f32 = if (total_tmp > stack_buf.len) try allocator.alloc(f32, total_tmp) else null;
+            defer if (heap_buf) |hb| allocator.free(hb);
+            const tmp = heap_buf orelse stack_buf[0..total_tmp];
+
+            var offset: usize = 0;
+            if (grad_b) |gb| {
+                std.debug.assert(gb.len >= n * r);
+                const h_buf = tmp[offset .. offset + mr];
+                offset += mr;
+                // H_s = scale * (X @ A^T)  [m, r]
+                sgemm(false, true, m, r, k, lora.scale, x, k, lora.a, k, 0.0, h_buf, r);
+                // dB += dY^T @ H_s  [n, r]
+                sgemm(true, false, n, r, m, 1.0, dy, n, h_buf, r, 1.0, gb, r);
+            }
+            if (need_dh) {
+                const dh_buf = tmp[offset .. offset + mr];
+                // dH_unscaled = scale * (dY @ B)  [m, r]
+                sgemm(false, false, m, r, n, lora.scale, dy, n, lora.b, r, 0.0, dh_buf, r);
+                if (grad_a) |ga| {
+                    std.debug.assert(ga.len >= r * k);
+                    // dA += dH_unscaled^T @ X  [r, k]
+                    sgemm(true, false, r, k, m, 1.0, dh_buf, r, x, k, 1.0, ga, k);
+                }
+                if (grad_x) |gx| {
+                    std.debug.assert(gx.len >= m * k);
+                    // dX += dH_unscaled @ A  [m, k]
+                    sgemm(false, false, m, k, r, 1.0, dh_buf, r, lora.a, k, 1.0, gx, k);
+                }
+            }
+        }
+    }
+
+    // Base weight gradient contribution: dX += dY @ W
+    if (grad_x) |gx| {
+        std.debug.assert(gx.len >= m * k);
+        if (w.asF32()) |wf32| {
+            sgemm(false, false, m, k, n, 1.0, dy, n, wf32, k, 1.0, gx, k);
+        } else {
+            var stack_row: [1024]f32 = undefined;
+            const heap_row: ?[]f32 = if (k > stack_row.len) try allocator.alloc(f32, k) else null;
+            defer if (heap_row) |hr| allocator.free(hr);
+            const row_f32 = heap_row orelse stack_row[0..k];
+            for (0..n) |j| {
+                quant.dequantizeRow(w.qtype, w.rowSlice(j), row_f32);
+                for (0..m) |i| {
+                    const dy_ij = dy[i * n + j];
+                    if (dy_ij == 0.0) continue;
+                    const dy_v: Vec = @splat(dy_ij);
+                    const gx_row = gx[i * k .. (i + 1) * k];
+                    var p: usize = 0;
+                    while (p + VecLen <= k) : (p += VecLen) {
+                        const gv: Vec = gx_row[p..][0..VecLen].*;
+                        const rv: Vec = row_f32[p..][0..VecLen].*;
+                        gx_row[p..][0..VecLen].* = @mulAdd(Vec, dy_v, rv, gv);
+                    }
+                    while (p < k) : (p += 1) gx_row[p] += dy_ij * row_f32[p];
+                }
+            }
+        }
+    }
+}
+
 test "linearForward with F32, Q8_0, and LoRA matches exact reference" {
     const a = std.testing.allocator;
     const M = 4;
@@ -1351,4 +1439,107 @@ test "Accelerate packing reuses an immutable matrix and invalidates on edit" {
     try std.testing.expect(first.ptr == w.pack.?.get(&w).?.ptr);
     std.mem.writeInt(u16, w.mutableBytes()[0..2], 0x3c00, .little);
     try std.testing.expectEqual(@as(f32, 1), w.pack.?.get(&w).?[0]);
+}
+
+test "loraBackward matches finite differences and trains Q8_0 QLoRA adapter" {
+    const autograd = @import("autograd.zig");
+    const a = std.testing.allocator;
+    const M: usize = 3;
+    const N: usize = 8;
+    const K: usize = 32;
+    const R: usize = 4;
+
+    var prng = std.Random.DefaultPrng.init(2026);
+    const rng = prng.random();
+
+    var x: [M * K]f32 = undefined;
+    var w_f32: [N * K]f32 = undefined;
+    var target: [M * N]f32 = undefined;
+    for (&x) |*v| v.* = (rng.float(f32) - 0.5) * 0.8;
+    for (&w_f32) |*v| v.* = (rng.float(f32) - 0.5) * 0.4;
+    for (&target) |*v| v.* = (rng.float(f32) - 0.5) * 1.5;
+
+    // 1) Finite-difference check on dense F32 base + LoRA
+    var wm = try WeightMatrix.fromF32(a, N, K, &w_f32);
+    defer wm.deinit(a);
+    const lora = try tensor_mod.LoraAdapter.init(a, N, K, R, 8.0);
+    for (lora.b) |*v| v.* = (rng.float(f32) - 0.5) * 0.5;
+    wm.lora = lora;
+
+    var y: [M * N]f32 = undefined;
+    var dy: [M * N]f32 = undefined;
+    linearForward(M, &wm, &x, null, &y, 1);
+    _ = autograd.mseLossAndGrad(&y, &target, &dy);
+
+    var grad_a: [R * K]f32 = @splat(0.0);
+    var grad_b: [N * R]f32 = @splat(0.0);
+    var grad_x: [M * K]f32 = @splat(0.0);
+    try loraBackward(a, M, &wm, &x, &dy, &grad_a, &grad_b, &grad_x);
+
+    const eps: f32 = 1e-3;
+    var y_tmp: [M * N]f32 = undefined;
+    var dy_tmp: [M * N]f32 = undefined;
+
+    // Check sampled entries of grad_a, grad_b, grad_x against central finite differences
+    for ([_]usize{ 0, 7, R * K - 1 }) |idx| {
+        const orig = lora.a[idx];
+        lora.a[idx] = orig + eps;
+        linearForward(M, &wm, &x, null, &y_tmp, 1);
+        const lp = autograd.mseLossAndGrad(&y_tmp, &target, &dy_tmp);
+        lora.a[idx] = orig - eps;
+        linearForward(M, &wm, &x, null, &y_tmp, 1);
+        const lm = autograd.mseLossAndGrad(&y_tmp, &target, &dy_tmp);
+        lora.a[idx] = orig;
+        try std.testing.expectApproxEqAbs((lp - lm) / (2.0 * eps), grad_a[idx], 5e-3);
+    }
+    for ([_]usize{ 0, 5, N * R - 1 }) |idx| {
+        const orig = lora.b[idx];
+        lora.b[idx] = orig + eps;
+        linearForward(M, &wm, &x, null, &y_tmp, 1);
+        const lp = autograd.mseLossAndGrad(&y_tmp, &target, &dy_tmp);
+        lora.b[idx] = orig - eps;
+        linearForward(M, &wm, &x, null, &y_tmp, 1);
+        const lm = autograd.mseLossAndGrad(&y_tmp, &target, &dy_tmp);
+        lora.b[idx] = orig;
+        try std.testing.expectApproxEqAbs((lp - lm) / (2.0 * eps), grad_b[idx], 5e-3);
+    }
+    for ([_]usize{ 0, 13, M * K - 1 }) |idx| {
+        const orig = x[idx];
+        x[idx] = orig + eps;
+        linearForward(M, &wm, &x, null, &y_tmp, 1);
+        const lp = autograd.mseLossAndGrad(&y_tmp, &target, &dy_tmp);
+        x[idx] = orig - eps;
+        linearForward(M, &wm, &x, null, &y_tmp, 1);
+        const lm = autograd.mseLossAndGrad(&y_tmp, &target, &dy_tmp);
+        x[idx] = orig;
+        try std.testing.expectApproxEqAbs((lp - lm) / (2.0 * eps), grad_x[idx], 5e-3);
+    }
+
+    // 2) End-to-end QLoRA training over frozen Q8_0 base weights with AdamW
+    var wm_q8 = try WeightMatrix.fromQuantized(a, N, K, &w_f32, .q8_0);
+    defer wm_q8.deinit(a);
+    const qlora = try tensor_mod.LoraAdapter.init(a, N, K, R, 8.0);
+    wm_q8.lora = qlora;
+
+    var opt_a = try autograd.AdamW.init(a, R * K, .{ .lr = 0.05, .weight_decay = 0.0, .grad_clip = 5.0 });
+    defer opt_a.deinit(a);
+    var opt_b = try autograd.AdamW.init(a, N * R, .{ .lr = 0.05, .weight_decay = 0.0, .grad_clip = 5.0 });
+    defer opt_b.deinit(a);
+
+    var initial_loss: f32 = 0.0;
+    var final_loss: f32 = 0.0;
+    for (0..80) |step| {
+        linearForward(M, &wm_q8, &x, null, &y, 1);
+        const loss = autograd.mseLossAndGrad(&y, &target, &dy);
+        if (step == 0) initial_loss = loss;
+        final_loss = loss;
+        @memset(&grad_a, 0.0);
+        @memset(&grad_b, 0.0);
+        @memset(&grad_x, 0.0);
+        try loraBackward(a, M, &wm_q8, &x, &dy, &grad_a, &grad_b, &grad_x);
+        opt_a.step(qlora.a, &grad_a);
+        opt_b.step(qlora.b, &grad_b);
+    }
+    try std.testing.expect(initial_loss > 0.05);
+    try std.testing.expect(final_loss < initial_loss * 0.05);
 }
