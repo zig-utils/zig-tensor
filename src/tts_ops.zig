@@ -8,6 +8,98 @@ const metal = @import("metal.zig");
 const VecLen: usize = if (builtin.cpu.arch == .x86_64) 8 else 4;
 const Vec = @Vector(VecLen, f32);
 
+inline fn simdMeanAndVar(slice: []const f32) struct { mean: f64, variance: f64 } {
+    if (slice.len == 0) return .{ .mean = 0.0, .variance = 0.0 };
+    const inv_n: f64 = 1.0 / @as(f64, @floatFromInt(slice.len));
+    var sum_v: @Vector(4, f64) = @splat(0.0);
+    var i: usize = 0;
+    while (i + 4 <= slice.len) : (i += 4) {
+        const fv: @Vector(4, f32) = slice[i..][0..4].*;
+        sum_v += @as(@Vector(4, f64), fv);
+    }
+    var sum: f64 = @reduce(.Add, sum_v);
+    while (i < slice.len) : (i += 1) sum += slice[i];
+    const mean = sum * inv_n;
+
+    const mean_v: @Vector(4, f64) = @splat(mean);
+    var var_v: @Vector(4, f64) = @splat(0.0);
+    i = 0;
+    while (i + 4 <= slice.len) : (i += 4) {
+        const fv: @Vector(4, f32) = slice[i..][0..4].*;
+        const d = @as(@Vector(4, f64), fv) - mean_v;
+        var_v = @mulAdd(@Vector(4, f64), d, d, var_v);
+    }
+    var var_sum: f64 = @reduce(.Add, var_v);
+    while (i < slice.len) : (i += 1) {
+        const d = @as(f64, slice[i]) - mean;
+        var_sum += d * d;
+    }
+    return .{ .mean = mean, .variance = var_sum * inv_n };
+}
+
+inline fn simdMeanSq(slice: []const f32) f64 {
+    if (slice.len == 0) return 0.0;
+    var sq_v: @Vector(4, f64) = @splat(0.0);
+    var i: usize = 0;
+    while (i + 4 <= slice.len) : (i += 4) {
+        const fv: @Vector(4, f32) = slice[i..][0..4].*;
+        const dv: @Vector(4, f64) = fv;
+        sq_v = @mulAdd(@Vector(4, f64), dv, dv, sq_v);
+    }
+    var sq: f64 = @reduce(.Add, sq_v);
+    while (i < slice.len) : (i += 1) {
+        const d: f64 = slice[i];
+        sq += d * d;
+    }
+    return sq / @as(f64, @floatFromInt(slice.len));
+}
+
+inline fn simdDot(a: []const f32, b: []const f32) f32 {
+    var acc: Vec = @splat(0.0);
+    var i: usize = 0;
+    while (i + VecLen <= a.len) : (i += VecLen) {
+        acc = @mulAdd(Vec, a[i..][0..VecLen].*, b[i..][0..VecLen].*, acc);
+    }
+    var sum = @reduce(.Add, acc);
+    while (i < a.len) : (i += 1) sum += a[i] * b[i];
+    return sum;
+}
+
+inline fn simdAxpy(dst: []f32, scale: f32, src: []const f32) void {
+    const sv: Vec = @splat(scale);
+    var i: usize = 0;
+    while (i + VecLen <= dst.len) : (i += VecLen) {
+        dst[i..][0..VecLen].* = @mulAdd(Vec, sv, src[i..][0..VecLen].*, dst[i..][0..VecLen].*);
+    }
+    while (i < dst.len) : (i += 1) dst[i] += scale * src[i];
+}
+
+inline fn tanhVec(x: Vec) Vec {
+    const one: Vec = @splat(1.0);
+    const neg_one: Vec = @splat(-1.0);
+    const zero: Vec = @splat(0.0);
+    const neg_two: Vec = @splat(-2.0);
+    const max_ax: Vec = @splat(20.0);
+    const ax = @min(max_ax, @abs(x));
+    const e = @exp(neg_two * ax);
+    const mag = (one - e) / (one + e);
+    return @select(f32, x < zero, neg_one * mag, mag);
+}
+
+inline fn sigmoidVec(x: Vec) Vec {
+    const lo: Vec = @splat(-80.0);
+    const hi: Vec = @splat(80.0);
+    const one: Vec = @splat(1.0);
+    return one / (one + @exp(-@min(hi, @max(lo, x))));
+}
+
+inline fn softplusVec(x: Vec) Vec {
+    const thresh: Vec = @splat(20.0);
+    const one: Vec = @splat(1.0);
+    const clamped = @min(thresh, x);
+    return @select(f32, x > thresh, x, @log(one + @exp(clamped)));
+}
+
 /// InstanceNorm1d in-place on channels-first `[channels, time]` (SIMD-accelerated).
 pub fn instanceNorm1d(
     x: []f32,
@@ -18,19 +110,11 @@ pub fn instanceNorm1d(
     eps: f32,
 ) void {
     if (time == 0) return;
-    const inv_t: f64 = 1.0 / @as(f64, @floatFromInt(time));
     for (0..channels) |c| {
         const row = x[c * time .. (c + 1) * time];
-        var sum: f64 = 0.0;
-        for (row) |v| sum += v;
-        const mean = sum * inv_t;
-        var var_sum: f64 = 0.0;
-        for (row) |v| {
-            const d = @as(f64, v) - mean;
-            var_sum += d * d;
-        }
-        const inv_std: f32 = @floatCast(1.0 / @sqrt(var_sum * inv_t + @as(f64, eps)));
-        const mean_f: f32 = @floatCast(mean);
+        const mv = simdMeanAndVar(row);
+        const inv_std: f32 = @floatCast(1.0 / @sqrt(mv.variance + @as(f64, eps)));
+        const mean_f: f32 = @floatCast(mv.mean);
         const w: f32 = if (weight) |ww| ww[c] else 1.0;
         const b: f32 = if (bias) |bb| bb[c] else 0.0;
         const scale_v: Vec = @splat(inv_std * w);
@@ -60,19 +144,11 @@ pub fn adaIN1d(
     if (time == 0) return;
     std.debug.assert(gamma.len >= channels and beta.len >= channels);
     if (metal.adaIN1d(x, gamma, beta, channels, time, eps)) return;
-    const inv_t: f64 = 1.0 / @as(f64, @floatFromInt(time));
     for (0..channels) |c| {
         const row = x[c * time .. (c + 1) * time];
-        var sum: f64 = 0.0;
-        for (row) |v| sum += v;
-        const mean = sum * inv_t;
-        var var_sum: f64 = 0.0;
-        for (row) |v| {
-            const d = @as(f64, v) - mean;
-            var_sum += d * d;
-        }
-        const inv_std: f32 = @floatCast(1.0 / @sqrt(var_sum * inv_t + @as(f64, eps)));
-        const mean_f: f32 = @floatCast(mean);
+        const mv = simdMeanAndVar(row);
+        const inv_std: f32 = @floatCast(1.0 / @sqrt(mv.variance + @as(f64, eps)));
+        const mean_f: f32 = @floatCast(mv.mean);
         const scale = (1.0 + gamma[c]) * inv_std;
         const shift = beta[c];
         const scale_v: Vec = @splat(scale);
@@ -100,19 +176,11 @@ pub fn adaLayerNorm(
     eps: f32,
 ) void {
     if (channels == 0) return;
-    const inv_c: f64 = 1.0 / @as(f64, @floatFromInt(channels));
     for (0..seq_len) |t| {
         const row = x[t * channels .. (t + 1) * channels];
-        var sum: f64 = 0.0;
-        for (row) |v| sum += v;
-        const mean = sum * inv_c;
-        var var_sum: f64 = 0.0;
-        for (row) |v| {
-            const d = @as(f64, v) - mean;
-            var_sum += d * d;
-        }
-        const inv_std: f32 = @floatCast(1.0 / @sqrt(var_sum * inv_c + @as(f64, eps)));
-        const mean_f: f32 = @floatCast(mean);
+        const mv = simdMeanAndVar(row);
+        const inv_std: f32 = @floatCast(1.0 / @sqrt(mv.variance + @as(f64, eps)));
+        const mean_f: f32 = @floatCast(mv.mean);
         const mean_v: Vec = @splat(mean_f);
         const inv_v: Vec = @splat(inv_std);
         const one_v: Vec = @splat(1.0);
@@ -138,12 +206,9 @@ pub fn rmsNormInplace(
     eps: f32,
 ) void {
     if (channels == 0) return;
-    const inv_c: f64 = 1.0 / @as(f64, @floatFromInt(channels));
     for (0..seq_len) |t| {
         const row = x[t * channels .. (t + 1) * channels];
-        var sq: f64 = 0.0;
-        for (row) |v| sq += @as(f64, v) * @as(f64, v);
-        const inv_rms: f32 = @floatCast(1.0 / @sqrt(sq * inv_c + @as(f64, eps)));
+        const inv_rms: f32 = @floatCast(1.0 / @sqrt(simdMeanSq(row) + @as(f64, eps)));
         const inv_v: Vec = @splat(inv_rms);
         var c: usize = 0;
         if (weight) |w| {
@@ -175,22 +240,13 @@ pub fn groupNorm1d(
 ) !void {
     if (time == 0 or num_groups == 0 or channels == 0 or channels % num_groups != 0) return error.InvalidArgument;
     const c_per_g = channels / num_groups;
-    const group_n = c_per_g * time;
-    const inv_n: f64 = 1.0 / @as(f64, @floatFromInt(group_n));
 
     for (0..num_groups) |g| {
         const c0 = g * c_per_g;
         const slice = x[c0 * time .. (c0 + c_per_g) * time];
-        var sum: f64 = 0.0;
-        for (slice) |v| sum += v;
-        const mean = sum * inv_n;
-        var var_sum: f64 = 0.0;
-        for (slice) |v| {
-            const d = @as(f64, v) - mean;
-            var_sum += d * d;
-        }
-        const inv_std: f32 = @floatCast(1.0 / @sqrt(var_sum * inv_n + @as(f64, eps)));
-        const mean_f: f32 = @floatCast(mean);
+        const mv = simdMeanAndVar(slice);
+        const inv_std: f32 = @floatCast(1.0 / @sqrt(mv.variance + @as(f64, eps)));
+        const mean_f: f32 = @floatCast(mv.mean);
         const mean_v: Vec = @splat(mean_f);
 
         for (0..c_per_g) |dc| {
@@ -227,7 +283,7 @@ pub fn leakyReluInplace(x: []f32, negative_slope: f32) void {
     }
 }
 
-/// Snake / SnakeBeta activation on channels-first `[channels, time]`:
+/// Snake / SnakeBeta activation on channels-first `[channels, time]` (SIMD-accelerated):
 ///   `y = x + (1 / beta) * sin^2(alpha * x)` (when `beta_opt == null`, `beta = alpha`).
 /// If `log_scale` is true (BigVGAN/Kokoro), applies `exp` to `alpha`/`beta`.
 pub fn snakeInplace(
@@ -245,39 +301,69 @@ pub fn snakeInplace(
         const b_raw = if (beta_opt) |b| b[c] else a_raw;
         const b = if (log_scale) @exp(b_raw) else b_raw;
         const inv_b = 1.0 / @max(@abs(b), 1e-9);
+        const av: Vec = @splat(a);
+        const inv_bv: Vec = @splat(inv_b);
         const row = x[c * time .. (c + 1) * time];
-        for (row) |*v| {
-            const s = @sin(a * v.*);
-            v.* = v.* + inv_b * s * s;
+        var i: usize = 0;
+        while (i + VecLen <= time) : (i += VecLen) {
+            const xv: Vec = row[i..][0..VecLen].*;
+            const s = @sin(av * xv);
+            row[i..][0..VecLen].* = @mulAdd(Vec, s * s, inv_bv, xv);
+        }
+        while (i < time) : (i += 1) {
+            const s = @sin(a * row[i]);
+            row[i] = row[i] + inv_b * s * s;
         }
     }
 }
 
 pub fn tanhInplace(x: []f32) void {
-    for (x) |*v| v.* = math.tanh(v.*);
+    var i: usize = 0;
+    while (i + VecLen <= x.len) : (i += VecLen) {
+        x[i..][0..VecLen].* = tanhVec(x[i..][0..VecLen].*);
+    }
+    while (i < x.len) : (i += 1) x[i] = math.tanh(x[i]);
 }
 
 pub fn sigmoidInplace(x: []f32) void {
-    for (x) |*v| v.* = 1.0 / (1.0 + @exp(-math.clamp(v.*, -80.0, 80.0)));
+    var i: usize = 0;
+    while (i + VecLen <= x.len) : (i += VecLen) {
+        x[i..][0..VecLen].* = sigmoidVec(x[i..][0..VecLen].*);
+    }
+    while (i < x.len) : (i += 1) x[i] = 1.0 / (1.0 + @exp(-math.clamp(x[i], -80.0, 80.0)));
 }
 
 pub fn softplusInplace(x: []f32) void {
-    for (x) |*v| {
-        v.* = if (v.* > 20.0) v.* else @log(1.0 + @exp(v.*));
+    var i: usize = 0;
+    while (i + VecLen <= x.len) : (i += VecLen) {
+        x[i..][0..VecLen].* = softplusVec(x[i..][0..VecLen].*);
+    }
+    while (i < x.len) : (i += 1) {
+        x[i] = if (x[i] > 20.0) x[i] else @log(1.0 + @exp(x[i]));
     }
 }
 
 pub fn mishInplace(x: []f32) void {
-    for (x) |*v| {
-        const sp = if (v.* > 20.0) v.* else @log(1.0 + @exp(v.*));
-        v.* = v.* * math.tanh(sp);
+    var i: usize = 0;
+    while (i + VecLen <= x.len) : (i += VecLen) {
+        const xv: Vec = x[i..][0..VecLen].*;
+        x[i..][0..VecLen].* = xv * tanhVec(softplusVec(xv));
+    }
+    while (i < x.len) : (i += 1) {
+        const sp = if (x[i] > 20.0) x[i] else @log(1.0 + @exp(x[i]));
+        x[i] = x[i] * math.tanh(sp);
     }
 }
 
 pub fn siluInplace(x: []f32) void {
-    for (x) |*v| {
-        const sig = 1.0 / (1.0 + @exp(-math.clamp(v.*, -80.0, 80.0)));
-        v.* = v.* * sig;
+    var i: usize = 0;
+    while (i + VecLen <= x.len) : (i += VecLen) {
+        const xv: Vec = x[i..][0..VecLen].*;
+        x[i..][0..VecLen].* = xv * sigmoidVec(xv);
+    }
+    while (i < x.len) : (i += 1) {
+        const sig = 1.0 / (1.0 + @exp(-math.clamp(x[i], -80.0, 80.0)));
+        x[i] = x[i] * sig;
     }
 }
 
@@ -337,20 +423,32 @@ pub fn relativeAttentionForward(
 
     @memset(out[0 .. seq_len * d_model], 0.0);
 
+    const rel_stride = rel_len * hd;
+    const rel_k_per_head = if (rel_k) |rk| (rk.len >= n_heads * rel_stride) else false;
+    const rel_v_per_head = if (rel_v) |rv| (rv.len >= n_heads * rel_stride) else false;
+
     for (0..n_heads) |h| {
         const h_off = h * hd;
+        const rk_head: ?[]const f32 = if (rel_k) |rk|
+            if (rel_k_per_head) rk[h * rel_stride .. (h + 1) * rel_stride] else rk
+        else
+            null;
+        const rv_head: ?[]const f32 = if (rel_v) |rv|
+            if (rel_v_per_head) rv[h * rel_stride .. (h + 1) * rel_stride] else rv
+        else
+            null;
+
         for (0..seq_len) |i| {
             const qi = q[i * d_model + h_off .. i * d_model + h_off + hd];
             var max_s: f32 = -math.inf(f32);
             for (0..seq_len) |j| {
                 const kj = k[j * d_model + h_off .. j * d_model + h_off + hd];
-                var dot: f32 = 0.0;
-                for (0..hd) |d| dot += qi[d] * kj[d];
-                if (rel_k) |rk| {
+                var dot = simdDot(qi, kj);
+                if (rk_head) |rk| {
                     const rel_idx_i = math.clamp(@as(isize, @intCast(j)) - @as(isize, @intCast(i)), -win_i, win_i) + win_i;
                     const r_off = @as(usize, @intCast(rel_idx_i)) * hd;
                     if (r_off + hd <= rk.len) {
-                        for (0..hd) |d| dot += qi[d] * rk[r_off + d];
+                        dot += simdDot(qi, rk[r_off .. r_off + hd]);
                     }
                 }
                 const s = dot * scale;
@@ -368,18 +466,17 @@ pub fn relativeAttentionForward(
             for (0..seq_len) |j| {
                 const p = scores[j] * inv_sum;
                 const vj = v[j * d_model + h_off .. j * d_model + h_off + hd];
-                for (0..hd) |d| oi[d] += p * vj[d];
-                if (rel_v) |rv| {
+                simdAxpy(oi, p, vj);
+                if (rv_head) |rv| {
                     const rel_idx_i = math.clamp(@as(isize, @intCast(j)) - @as(isize, @intCast(i)), -win_i, win_i) + win_i;
                     const r_off = @as(usize, @intCast(rel_idx_i)) * hd;
                     if (r_off + hd <= rv.len) {
-                        for (0..hd) |d| oi[d] += p * rv[r_off + d];
+                        simdAxpy(oi, p, rv[r_off .. r_off + hd]);
                     }
                 }
             }
         }
     }
-    _ = rel_len;
 }
 
 test "adaIN1d normalizes and applies style modulation" {
@@ -419,4 +516,81 @@ test "rmsNormInplace and groupNorm1d normalize accurately" {
     const mean1 = (g[4] + g[5] + g[6] + g[7]) / 4.0;
     try std.testing.expectApproxEqAbs(@as(f32, 0.0), mean0, 1e-4);
     try std.testing.expectApproxEqAbs(@as(f32, 2.0), mean1, 1e-4);
+}
+
+test "SIMD TTS activations match scalar definitions across vector + tail lanes" {
+    const base = [_]f32{ -3.5, -1.0, -0.25, 0.0, 0.25, 1.0, 3.5, 25.0, -100.0 };
+
+    var t = base;
+    tanhInplace(&t);
+    for (base, t) |x, y| try std.testing.expectApproxEqAbs(math.tanh(x), y, 1e-5);
+
+    var s = base;
+    sigmoidInplace(&s);
+    for (base, s) |x, y| {
+        const exp_y = 1.0 / (1.0 + @exp(-math.clamp(x, -80.0, 80.0)));
+        try std.testing.expectApproxEqAbs(exp_y, y, 1e-5);
+    }
+
+    var sp = base;
+    softplusInplace(&sp);
+    for (base, sp) |x, y| {
+        const exp_y = if (x > 20.0) x else @log(1.0 + @exp(x));
+        try std.testing.expectApproxEqAbs(exp_y, y, 1e-5);
+    }
+
+    var m = base;
+    mishInplace(&m);
+    for (base, m) |x, y| {
+        const sv = if (x > 20.0) x else @log(1.0 + @exp(x));
+        try std.testing.expectApproxEqAbs(x * math.tanh(sv), y, 1e-5);
+    }
+
+    var si = base;
+    siluInplace(&si);
+    for (base, si) |x, y| {
+        const exp_y = x / (1.0 + @exp(-math.clamp(x, -80.0, 80.0)));
+        try std.testing.expectApproxEqAbs(exp_y, y, 1e-5);
+    }
+
+    var sn = [_]f32{ -1.0, -0.5, 0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0 };
+    const alpha = [_]f32{2.0};
+    const beta = [_]f32{4.0};
+    const sn_orig = sn;
+    snakeInplace(&sn, 1, sn.len, &alpha, &beta, false);
+    for (sn_orig, sn) |x, y| {
+        const sv = @sin(2.0 * x);
+        try std.testing.expectApproxEqAbs(x + 0.25 * sv * sv, y, 1e-5);
+    }
+}
+
+test "relativeAttentionForward supports both shared and per-head relative embeddings" {
+    const a = std.testing.allocator;
+    const seq_len: usize = 4;
+    const n_heads: usize = 2;
+    const hd: usize = 8;
+    const d_model = n_heads * hd;
+    const window: usize = 2;
+    const rel_len = 2 * window + 1;
+
+    var prng = std.Random.DefaultPrng.init(515);
+    const rng = prng.random();
+    var q: [seq_len * d_model]f32 = undefined;
+    var k: [seq_len * d_model]f32 = undefined;
+    var v: [seq_len * d_model]f32 = undefined;
+    for (&q) |*x| x.* = rng.float(f32) - 0.5;
+    for (&k) |*x| x.* = rng.float(f32) - 0.5;
+    for (&v) |*x| x.* = rng.float(f32) - 0.5;
+
+    var rel_k_shared: [rel_len * hd]f32 = undefined;
+    for (&rel_k_shared) |*x| x.* = rng.float(f32) * 0.2;
+    var rel_k_per_head: [n_heads * rel_len * hd]f32 = undefined;
+    @memcpy(rel_k_per_head[0 .. rel_len * hd], &rel_k_shared);
+    @memcpy(rel_k_per_head[rel_len * hd ..], &rel_k_shared);
+
+    var out_shared: [seq_len * d_model]f32 = undefined;
+    var out_per_head: [seq_len * d_model]f32 = undefined;
+    try relativeAttentionForward(a, &q, &k, &v, &rel_k_shared, null, seq_len, d_model, n_heads, window, &out_shared);
+    try relativeAttentionForward(a, &q, &k, &v, &rel_k_per_head, null, seq_len, d_model, n_heads, window, &out_per_head);
+    for (out_shared, out_per_head) |s, p| try std.testing.expectApproxEqAbs(s, p, 1e-5);
 }
