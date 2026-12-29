@@ -88,6 +88,89 @@ pub const Tensor = struct {
         @memcpy(self.data, src);
     }
 
+    /// Deep-copy into a newly allocated owned `Tensor`.
+    pub fn clone(self: *const Tensor, allocator: std.mem.Allocator) !Tensor {
+        const data = try allocator.dupe(f32, self.data);
+        return .{ .data = data, .shape = self.shape, .ndim = self.ndim, .owned = true };
+    }
+
+    /// Return a zero-copy reshaped non-owning view with the same `numel()`.
+    pub fn reshape(self: *const Tensor, new_dims: []const usize) !Tensor {
+        if (new_dims.len == 0 or new_dims.len > 4) return error.InvalidArgument;
+        var shape = [4]usize{ 0, 0, 0, 0 };
+        var n: usize = 1;
+        for (new_dims, 0..) |d, i| {
+            shape[i] = d;
+            n = try std.math.mul(usize, n, d);
+        }
+        if (n != self.data.len) return error.InvalidArgument;
+        return .{ .data = self.data, .shape = shape, .ndim = @intCast(new_dims.len), .owned = false };
+    }
+
+    pub fn sum(self: *const Tensor) f64 {
+        var acc: @Vector(4, f64) = @splat(0.0);
+        var i: usize = 0;
+        while (i + 4 <= self.data.len) : (i += 4) {
+            const fv: @Vector(4, f32) = self.data[i..][0..4].*;
+            acc += @as(@Vector(4, f64), fv);
+        }
+        var total: f64 = @reduce(.Add, acc);
+        while (i < self.data.len) : (i += 1) total += self.data[i];
+        return total;
+    }
+
+    pub fn mean(self: *const Tensor) f32 {
+        if (self.data.len == 0) return 0.0;
+        return @floatCast(self.sum() / @as(f64, @floatFromInt(self.data.len)));
+    }
+
+    pub fn l2Norm(self: *const Tensor) f32 {
+        var sq_v: @Vector(4, f64) = @splat(0.0);
+        var i: usize = 0;
+        while (i + 4 <= self.data.len) : (i += 4) {
+            const fv: @Vector(4, f32) = self.data[i..][0..4].*;
+            const dv: @Vector(4, f64) = fv;
+            sq_v = @mulAdd(@Vector(4, f64), dv, dv, sq_v);
+        }
+        var sq: f64 = @reduce(.Add, sq_v);
+        while (i < self.data.len) : (i += 1) {
+            const d: f64 = self.data[i];
+            sq += d * d;
+        }
+        return @floatCast(@sqrt(sq));
+    }
+
+    pub fn minVal(self: *const Tensor) f32 {
+        if (self.data.len == 0) return 0.0;
+        var best = self.data[0];
+        for (self.data[1..]) |v| {
+            if (v < best) best = v;
+        }
+        return best;
+    }
+
+    pub fn maxVal(self: *const Tensor) f32 {
+        if (self.data.len == 0) return 0.0;
+        var best = self.data[0];
+        for (self.data[1..]) |v| {
+            if (v > best) best = v;
+        }
+        return best;
+    }
+
+    pub fn argmax(self: *const Tensor) usize {
+        if (self.data.len == 0) return 0;
+        var best_i: usize = 0;
+        var best_v: f32 = -std.math.inf(f32);
+        for (self.data, 0..) |v, i| {
+            if (v > best_v) {
+                best_v = v;
+                best_i = i;
+            }
+        }
+        return best_i;
+    }
+
     pub fn row(self: *const Tensor, r: usize) []f32 {
         const cols = self.shape[1];
         return self.data[r * cols .. (r + 1) * cols];
@@ -293,6 +376,19 @@ test "Tensor 1D-4D, fromSlice, view, fill, copyFrom, and overflow checks" {
     try std.testing.expectError(error.Overflow, Tensor.init2D(a, std.math.maxInt(usize), 2));
     try std.testing.expectError(error.InvalidArgument, Tensor.fromSlice(a, &.{ 2, 2 }, &src));
     try std.testing.expectError(error.InvalidArgument, LoraAdapter.init(a, 4, 0, 2, 4.0));
+
+    // Clone, reshape, and SIMD reductions
+    var c2 = try t2.clone(a);
+    defer c2.deinit(a);
+    const reshaped = try c2.reshape(&.{ 3, 2 });
+    try std.testing.expectEqualSlices(usize, &.{ 3, 2 }, reshaped.shapeSlice());
+    try std.testing.expectError(error.InvalidArgument, c2.reshape(&.{ 2, 2 }));
+    try std.testing.expectApproxEqAbs(@as(f64, 21.0), c2.sum(), 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 3.5), c2.mean(), 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, @sqrt(91.0)), c2.l2Norm(), 1e-4);
+    try std.testing.expectEqual(@as(f32, 1.0), c2.minVal());
+    try std.testing.expectEqual(@as(f32, 6.0), c2.maxVal());
+    try std.testing.expectEqual(@as(usize, 5), c2.argmax());
 }
 
 test "WeightMatrix fromF32 validation and round-trip" {
