@@ -37,6 +37,7 @@ pub const formats = struct {
     pub const gguf = @import("formats/gguf.zig");
     pub const ggml = @import("formats/ggml.zig");
     pub const npy = @import("formats/npy.zig");
+    pub const wav = @import("formats/wav.zig");
 };
 
 test {
