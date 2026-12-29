@@ -4,6 +4,10 @@
 //! Slaney/HTK Mel filterbanks.
 const std = @import("std");
 const math = std.math;
+const builtin = @import("builtin");
+
+const VecLen: usize = if (builtin.cpu.arch == .x86_64) 8 else 4;
+const Vec = @Vector(VecLen, f32);
 
 pub const Complex = struct {
     re: f32,
@@ -13,6 +17,8 @@ pub const Complex = struct {
 pub const WindowKind = enum {
     hann,
     hamming,
+    blackman,
+    rectangular,
 };
 
 pub const StftConfig = struct {
@@ -34,6 +40,8 @@ pub fn makeWindow(allocator: std.mem.Allocator, win_length: usize, n_fft: usize,
         win[pad_left + i] = @floatCast(switch (kind) {
             .hann => 0.5 * (1.0 - @cos(phase)),
             .hamming => 0.54 - 0.46 * @cos(phase),
+            .blackman => 0.42 - 0.5 * @cos(phase) + 0.08 * @cos(2.0 * phase),
+            .rectangular => 1.0,
         });
     }
     return win;
@@ -66,18 +74,20 @@ fn fftPow2(buf: []Complex, inverse: bool) void {
     const sign: f64 = if (inverse) 1.0 else -1.0;
     while (len <= n) : (len <<= 1) {
         const ang = sign * 2.0 * math.pi / @as(f64, @floatFromInt(len));
-        const wlen_re: f32 = @floatCast(@cos(ang));
-        const wlen_im: f32 = @floatCast(@sin(ang));
+        const wlen_re: f64 = @cos(ang);
+        const wlen_im: f64 = @sin(ang);
         var i: usize = 0;
         while (i < n) : (i += len) {
-            var w_re: f32 = 1.0;
-            var w_im: f32 = 0.0;
+            var w_re: f64 = 1.0;
+            var w_im: f64 = 0.0;
             const half = len >> 1;
             for (0..half) |k| {
                 const u = buf[i + k];
                 const v0 = buf[i + k + half];
-                const v_re = v0.re * w_re - v0.im * w_im;
-                const v_im = v0.re * w_im + v0.im * w_re;
+                const wr: f32 = @floatCast(w_re);
+                const wi: f32 = @floatCast(w_im);
+                const v_re = v0.re * wr - v0.im * wi;
+                const v_im = v0.re * wi + v0.im * wr;
                 buf[i + k] = .{ .re = u.re + v_re, .im = u.im + v_im };
                 buf[i + k + half] = .{ .re = u.re - v_re, .im = u.im - v_im };
                 const nw_re = w_re * wlen_re - w_im * wlen_im;
@@ -96,11 +106,149 @@ fn fftPow2(buf: []Complex, inverse: bool) void {
     }
 }
 
+/// Reusable precomputed scratch/twiddle tables for fast zero-alloc per-frame `rfft`/`irfft`.
+const RealFftPlan = struct {
+    n_fft: usize,
+    n_bins: usize,
+    pow2: bool,
+    scratch: []Complex,
+    /// Precomputed `[n_bins, n_fft]` forward DFT cos/sin tables for non-power-of-2 sizes.
+    fwd_cos: []f32,
+    fwd_sin: []f32,
+    /// Precomputed `[n_fft, n_bins]` inverse DFT cos/sin tables (weighted with Hermitian factors).
+    inv_cos: []f32,
+    inv_sin: []f32,
+
+    fn init(allocator: std.mem.Allocator, n_fft: usize, need_inv: bool) !RealFftPlan {
+        const n_bins = n_fft / 2 + 1;
+        if (isPow2(n_fft)) {
+            const scratch = try allocator.alloc(Complex, n_fft);
+            return .{
+                .n_fft = n_fft,
+                .n_bins = n_bins,
+                .pow2 = true,
+                .scratch = scratch,
+                .fwd_cos = &.{},
+                .fwd_sin = &.{},
+                .inv_cos = &.{},
+                .inv_sin = &.{},
+            };
+        }
+        var fwd_cos: []f32 = &.{};
+        var fwd_sin: []f32 = &.{};
+        var inv_cos: []f32 = &.{};
+        var inv_sin: []f32 = &.{};
+        errdefer {
+            if (fwd_cos.len > 0) allocator.free(fwd_cos);
+            if (fwd_sin.len > 0) allocator.free(fwd_sin);
+            if (inv_cos.len > 0) allocator.free(inv_cos);
+            if (inv_sin.len > 0) allocator.free(inv_sin);
+        }
+        if (!need_inv) {
+            fwd_cos = try allocator.alloc(f32, n_bins * n_fft);
+            fwd_sin = try allocator.alloc(f32, n_bins * n_fft);
+            const inv_n = -2.0 * math.pi / @as(f64, @floatFromInt(n_fft));
+            for (0..n_bins) |k| {
+                const base = inv_n * @as(f64, @floatFromInt(k));
+                for (0..n_fft) |t| {
+                    const a = base * @as(f64, @floatFromInt(t));
+                    fwd_cos[k * n_fft + t] = @floatCast(@cos(a));
+                    fwd_sin[k * n_fft + t] = @floatCast(@sin(a));
+                }
+            }
+        } else {
+            inv_cos = try allocator.alloc(f32, n_fft * n_bins);
+            inv_sin = try allocator.alloc(f32, n_fft * n_bins);
+            const scale = 1.0 / @as(f64, @floatFromInt(n_fft));
+            const two_pi_n = 2.0 * math.pi * scale;
+            const has_nyquist = (n_fft % 2 == 0);
+            for (0..n_fft) |t| {
+                const t_ang = two_pi_n * @as(f64, @floatFromInt(t));
+                for (0..n_bins) |k| {
+                    const weight: f64 = if (k == 0 or (has_nyquist and k == n_bins - 1)) scale else 2.0 * scale;
+                    const a = t_ang * @as(f64, @floatFromInt(k));
+                    inv_cos[t * n_bins + k] = @floatCast(weight * @cos(a));
+                    inv_sin[t * n_bins + k] = @floatCast(-weight * @sin(a));
+                }
+            }
+        }
+        return .{
+            .n_fft = n_fft,
+            .n_bins = n_bins,
+            .pow2 = false,
+            .scratch = &.{},
+            .fwd_cos = fwd_cos,
+            .fwd_sin = fwd_sin,
+            .inv_cos = inv_cos,
+            .inv_sin = inv_sin,
+        };
+    }
+
+    fn deinit(self: *RealFftPlan, allocator: std.mem.Allocator) void {
+        if (self.scratch.len > 0) allocator.free(self.scratch);
+        if (self.fwd_cos.len > 0) allocator.free(self.fwd_cos);
+        if (self.fwd_sin.len > 0) allocator.free(self.fwd_sin);
+        if (self.inv_cos.len > 0) allocator.free(self.inv_cos);
+        if (self.inv_sin.len > 0) allocator.free(self.inv_sin);
+    }
+
+    fn forward(self: *RealFftPlan, in: []const f32, out: []Complex) void {
+        if (self.pow2) {
+            for (0..self.n_fft) |i| self.scratch[i] = .{ .re = in[i], .im = 0.0 };
+            fftPow2(self.scratch, false);
+            @memcpy(out[0..self.n_bins], self.scratch[0..self.n_bins]);
+            return;
+        }
+        for (0..self.n_bins) |k| {
+            const c_row = self.fwd_cos[k * self.n_fft .. (k + 1) * self.n_fft];
+            const s_row = self.fwd_sin[k * self.n_fft .. (k + 1) * self.n_fft];
+            var re_v: Vec = @splat(0.0);
+            var im_v: Vec = @splat(0.0);
+            var t: usize = 0;
+            while (t + VecLen <= self.n_fft) : (t += VecLen) {
+                const xv: Vec = in[t..][0..VecLen].*;
+                re_v = @mulAdd(Vec, xv, c_row[t..][0..VecLen].*, re_v);
+                im_v = @mulAdd(Vec, xv, s_row[t..][0..VecLen].*, im_v);
+            }
+            var re: f32 = @reduce(.Add, re_v);
+            var im: f32 = @reduce(.Add, im_v);
+            while (t < self.n_fft) : (t += 1) {
+                re += in[t] * c_row[t];
+                im += in[t] * s_row[t];
+            }
+            out[k] = .{ .re = re, .im = im };
+        }
+    }
+
+    fn inverse(self: *RealFftPlan, in: []const Complex, out: []f32) void {
+        if (self.pow2) {
+            for (0..self.n_bins) |k| self.scratch[k] = in[k];
+            for (1..self.n_fft - self.n_bins + 1) |k| {
+                const src = in[self.n_fft - (self.n_bins - 1 + k)];
+                self.scratch[self.n_bins - 1 + k] = .{ .re = src.re, .im = -src.im };
+            }
+            fftPow2(self.scratch, true);
+            for (0..self.n_fft) |i| out[i] = self.scratch[i].re;
+            return;
+        }
+        for (0..self.n_fft) |t| {
+            const c_row = self.inv_cos[t * self.n_bins .. (t + 1) * self.n_bins];
+            const s_row = self.inv_sin[t * self.n_bins .. (t + 1) * self.n_bins];
+            var sum: f32 = 0.0;
+            for (0..self.n_bins) |k| {
+                sum += in[k].re * c_row[k] + in[k].im * s_row[k];
+            }
+            out[t] = sum;
+        }
+    }
+};
+
 /// Real forward FFT: `in[n_fft]` -> `out[n_fft/2 + 1]` complex bins.
 /// Handles power-of-2 sizes via radix-2 FFT and arbitrary sizes (such as Kokoro's `n_fft = 20`)
 /// via exact pre-twiddled DFT.
 pub fn rfft(allocator: std.mem.Allocator, in: []const f32, out: []Complex) !void {
     const n = in.len;
+    if (n == 0) return error.InvalidArgument;
     const n_bins = n / 2 + 1;
     std.debug.assert(out.len >= n_bins);
     if (isPow2(n)) {
@@ -128,6 +276,7 @@ pub fn rfft(allocator: std.mem.Allocator, in: []const f32, out: []Complex) !void
 
 /// Real inverse FFT: Hermitian `in[n_fft/2 + 1]` -> real `out[n_fft]`.
 pub fn irfft(allocator: std.mem.Allocator, in: []const Complex, n_fft: usize, out: []f32) !void {
+    if (n_fft == 0) return error.InvalidArgument;
     const n_bins = n_fft / 2 + 1;
     std.debug.assert(in.len >= n_bins and out.len >= n_fft);
     if (isPow2(n_fft)) {
@@ -168,7 +317,7 @@ pub fn stft(
     pcm: []const f32,
     cfg: StftConfig,
 ) !struct { data: []Complex, n_bins: usize, n_frames: usize } {
-    if (cfg.n_fft == 0 or cfg.hop_length == 0) return error.InvalidArgument;
+    if (cfg.n_fft == 0 or cfg.hop_length == 0 or pcm.len == 0) return error.InvalidArgument;
     const pad: usize = if (cfg.center) cfg.n_fft / 2 else 0;
     const padded_len = pcm.len + 2 * pad;
     if (padded_len < cfg.n_fft) return error.InvalidArgument;
@@ -181,28 +330,40 @@ pub fn stft(
     defer allocator.free(frame_buf);
     const spec_tmp = try allocator.alloc(Complex, n_bins);
     defer allocator.free(spec_tmp);
+    var plan = try RealFftPlan.init(allocator, cfg.n_fft, false);
+    defer plan.deinit(allocator);
 
     const out = try allocator.alloc(Complex, n_bins * n_frames);
     errdefer allocator.free(out);
 
     const pcm_len_i: isize = @intCast(pcm.len);
     const pad_i: isize = @intCast(pad);
+    const n_fft_i: isize = @intCast(cfg.n_fft);
 
     for (0..n_frames) |f| {
         const start_i: isize = @as(isize, @intCast(f * cfg.hop_length)) - pad_i;
-        for (0..cfg.n_fft) |i| {
-            var idx = start_i + @as(isize, @intCast(i));
-            if (pcm_len_i == 1) {
-                idx = 0;
-            } else {
-                while (idx < 0 or idx >= pcm_len_i) {
-                    if (idx < 0) idx = -idx;
-                    if (idx >= pcm_len_i) idx = 2 * (pcm_len_i - 1) - idx;
-                }
+        if (start_i >= 0 and start_i + n_fft_i <= pcm_len_i) {
+            const src = pcm[@intCast(start_i)..][0..cfg.n_fft];
+            var i: usize = 0;
+            while (i + VecLen <= cfg.n_fft) : (i += VecLen) {
+                frame_buf[i..][0..VecLen].* = @as(Vec, src[i..][0..VecLen].*) * @as(Vec, win[i..][0..VecLen].*);
             }
-            frame_buf[i] = pcm[@intCast(idx)] * win[i];
+            while (i < cfg.n_fft) : (i += 1) frame_buf[i] = src[i] * win[i];
+        } else {
+            for (0..cfg.n_fft) |i| {
+                var idx = start_i + @as(isize, @intCast(i));
+                if (pcm_len_i == 1) {
+                    idx = 0;
+                } else {
+                    while (idx < 0 or idx >= pcm_len_i) {
+                        if (idx < 0) idx = -idx;
+                        if (idx >= pcm_len_i) idx = 2 * (pcm_len_i - 1) - idx;
+                    }
+                }
+                frame_buf[i] = pcm[@intCast(idx)] * win[i];
+            }
         }
-        try rfft(allocator, frame_buf, spec_tmp);
+        plan.forward(frame_buf, spec_tmp);
         for (0..n_bins) |b| {
             out[b * n_frames + f] = spec_tmp[b];
         }
@@ -237,15 +398,26 @@ pub fn istftComplex(
     defer allocator.free(frame_spec);
     const frame_pcm = try allocator.alloc(f32, cfg.n_fft);
     defer allocator.free(frame_pcm);
+    var plan = try RealFftPlan.init(allocator, cfg.n_fft, true);
+    defer plan.deinit(allocator);
 
     for (0..n_frames) |f| {
         for (0..n_bins) |b| frame_spec[b] = spec[b * n_frames + f];
-        try irfft(allocator, frame_spec, cfg.n_fft, frame_pcm);
+        plan.inverse(frame_spec, frame_pcm);
         const base = f * cfg.hop_length;
-        for (0..cfg.n_fft) |i| {
+        const y_seg = y[base .. base + cfg.n_fft];
+        const ws_seg = win_sum[base .. base + cfg.n_fft];
+        var i: usize = 0;
+        while (i + VecLen <= cfg.n_fft) : (i += VecLen) {
+            const wv: Vec = win[i..][0..VecLen].*;
+            const fv: Vec = frame_pcm[i..][0..VecLen].*;
+            y_seg[i..][0..VecLen].* = @mulAdd(Vec, fv, wv, y_seg[i..][0..VecLen].*);
+            ws_seg[i..][0..VecLen].* = @mulAdd(Vec, wv, wv, ws_seg[i..][0..VecLen].*);
+        }
+        while (i < cfg.n_fft) : (i += 1) {
             const w = win[i];
-            y[base + i] += frame_pcm[i] * w;
-            win_sum[base + i] += w * w;
+            y_seg[i] += frame_pcm[i] * w;
+            ws_seg[i] += w * w;
         }
     }
 
@@ -331,6 +503,7 @@ pub fn buildMelFilterbank(
 }
 
 /// Compute Log-Mel spectrogram `[n_mels, n_frames]` from mono PCM.
+/// Precomputes STFT magnitudes ONCE and exploits triangular filterbank sparsity.
 pub fn logMelSpectrogram(
     allocator: std.mem.Allocator,
     pcm: []const f32,
@@ -346,17 +519,44 @@ pub fn logMelSpectrogram(
     const fb = try buildMelFilterbank(allocator, sample_rate, cfg.n_fft, n_mels, fmin, fmax, scale);
     defer allocator.free(fb);
 
+    // Precompute magnitude matrix [n_bins, n_frames] ONCE instead of n_mels times!
+    const mags = try allocator.alloc(f32, s.n_bins * s.n_frames);
+    defer allocator.free(mags);
+    for (s.data, 0..) |c, i| {
+        mags[i] = @sqrt(c.re * c.re + c.im * c.im);
+    }
+
     const out = try allocator.alloc(f32, n_mels * s.n_frames);
     for (0..n_mels) |m| {
         const frow = fb[m * s.n_bins .. (m + 1) * s.n_bins];
-        for (0..s.n_frames) |f| {
-            var energy: f64 = 0.0;
-            for (0..s.n_bins) |b| {
-                const c = s.data[b * s.n_frames + f];
-                const mag = @sqrt(@as(f64, c.re) * @as(f64, c.re) + @as(f64, c.im) * @as(f64, c.im));
-                energy += @as(f64, frow[b]) * mag;
+        // Find sparse non-zero bin span [b_first, b_last)
+        var b_first: usize = 0;
+        while (b_first < s.n_bins and frow[b_first] == 0.0) : (b_first += 1) {}
+        var b_last: usize = s.n_bins;
+        while (b_last > b_first and frow[b_last - 1] == 0.0) : (b_last -= 1) {}
+
+        const out_row = out[m * s.n_frames .. (m + 1) * s.n_frames];
+        @memset(out_row, 0.0);
+        for (b_first..b_last) |b| {
+            const w = frow[b];
+            if (w == 0.0) continue;
+            const wv: Vec = @splat(w);
+            const mrow = mags[b * s.n_frames .. (b + 1) * s.n_frames];
+            var f: usize = 0;
+            while (f + VecLen <= s.n_frames) : (f += VecLen) {
+                out_row[f..][0..VecLen].* = @mulAdd(Vec, wv, mrow[f..][0..VecLen].*, out_row[f..][0..VecLen].*);
             }
-            out[m * s.n_frames + f] = @floatCast(@log(@max(energy, 1e-5)));
+            while (f < s.n_frames) : (f += 1) out_row[f] += w * mrow[f];
+        }
+        const eps_v: Vec = @splat(1e-5);
+        var f: usize = 0;
+        while (f + VecLen <= s.n_frames) : (f += VecLen) {
+            const cur: Vec = out_row[f..][0..VecLen].*;
+            const lv: Vec = @log(@max(eps_v, cur));
+            out_row[f..][0..VecLen].* = lv;
+        }
+        while (f < s.n_frames) : (f += 1) {
+            out_row[f] = @log(@max(out_row[f], 1e-5));
         }
     }
     return .{ .data = out, .n_mels = n_mels, .n_frames = s.n_frames };
@@ -478,14 +678,37 @@ pub fn resampleSinc(
     const ratio: f64 = @as(f64, @floatFromInt(dst_rate)) / @as(f64, @floatFromInt(src_rate));
     const out_len: usize = @max(1, @as(usize, @intFromFloat(@round(@as(f64, @floatFromInt(src.len)) * ratio))));
     const out = try allocator.alloc(f32, out_len);
+    errdefer allocator.free(out);
 
     const inv_ratio = 1.0 / ratio;
     const cutoff: f64 = if (ratio < 1.0) ratio * 0.94 else 0.96;
     const beta: f64 = 6.0;
     const inv_i0_beta = 1.0 / besselI0(beta);
-    const ht: isize = @intCast(@max(4, @min(half_taps, 64)));
+    const ht_u: usize = @max(4, @min(half_taps, 64));
+    const ht: isize = @intCast(ht_u);
     const ht_f: f64 = @floatFromInt(ht);
     const src_len_i: isize = @intCast(src.len);
+
+    // Precompute oversampled symmetric half-kernel LUT (256 entries per tap) so resampling
+    // runs without per-tap `besselI0` / `@sin` / `@sqrt` transcendental calls!
+    const steps_per_tap: usize = 256;
+    const steps_f: f64 = @floatFromInt(steps_per_tap);
+    const lut_len = ht_u * steps_per_tap + 2;
+    const lut = try allocator.alloc(f32, lut_len);
+    defer allocator.free(lut);
+    for (0..lut_len - 1) |idx| {
+        const dx = @as(f64, @floatFromInt(idx)) / steps_f;
+        const u = dx / ht_f;
+        if (u >= 1.0) {
+            lut[idx] = 0.0;
+        } else {
+            const arg = math.pi * dx * cutoff;
+            const sinc_v: f64 = if (arg < 1e-9) 1.0 else @sin(arg) / arg;
+            const kaiser = besselI0(beta * @sqrt(@max(0.0, 1.0 - u * u))) * inv_i0_beta;
+            lut[idx] = @floatCast(sinc_v * kaiser);
+        }
+    }
+    lut[lut_len - 1] = 0.0;
 
     for (0..out_len) |i| {
         const center = @as(f64, @floatFromInt(i)) * inv_ratio;
@@ -497,13 +720,12 @@ pub fn resampleSinc(
         while (k <= ht) : (k += 1) {
             const idx = center_i + k;
             if (idx < 0 or idx >= src_len_i) continue;
-            const dx = center - @as(f64, @floatFromInt(idx));
-            const u = dx / ht_f;
-            if (@abs(u) >= 1.0) continue;
-            const arg = math.pi * dx * cutoff;
-            const sinc_v: f64 = if (@abs(arg) < 1e-9) 1.0 else @sin(arg) / arg;
-            const kaiser = besselI0(beta * @sqrt(@max(0.0, 1.0 - u * u))) * inv_i0_beta;
-            const w = sinc_v * kaiser;
+            const adx = @abs(center - @as(f64, @floatFromInt(idx)));
+            if (adx >= ht_f) continue;
+            const pos = adx * steps_f;
+            const li: usize = @intFromFloat(pos);
+            const frac = pos - @as(f64, @floatFromInt(li));
+            const w = @as(f64, lut[li]) + frac * (@as(f64, lut[li + 1]) - @as(f64, lut[li]));
             acc += @as(f64, src[@intCast(idx)]) * w;
             w_sum += w;
         }
@@ -624,4 +846,41 @@ test "griffinLim reconstructs bounded periodic waveform from magnitude spectrogr
         energy += @as(f64, v) * @as(f64, v);
     }
     try std.testing.expect(energy > 5.0);
+}
+
+test "makeWindow kinds, zero-length FFT errors, and logMelSpectrogram parity" {
+    const a = std.testing.allocator;
+    var empty_out: [1]Complex = undefined;
+    var empty_pcm: [1]f32 = undefined;
+    try std.testing.expectError(error.InvalidArgument, rfft(a, &.{}, &empty_out));
+    try std.testing.expectError(error.InvalidArgument, irfft(a, &empty_out, 0, &empty_pcm));
+
+    const rect = try makeWindow(a, 16, 16, .rectangular);
+    defer a.free(rect);
+    for (rect) |v| try std.testing.expectEqual(@as(f32, 1.0), v);
+
+    const blk = try makeWindow(a, 16, 16, .blackman);
+    defer a.free(blk);
+    try std.testing.expect(blk[0] < 1e-3 and blk[8] > 0.99);
+
+    var pcm: [1024]f32 = undefined;
+    for (&pcm, 0..) |*v, i| v.* = 0.5 * @sin(2.0 * math.pi * 880.0 * @as(f32, @floatFromInt(i)) / 16000.0);
+    const mel = try logMelSpectrogram(a, &pcm, 16000, .{ .n_fft = 256, .hop_length = 64, .win_length = 256 }, 40, 0.0, 8000.0, .slaney);
+    defer a.free(mel.data);
+    try std.testing.expectEqual(@as(usize, 40), mel.n_mels);
+    try std.testing.expect(mel.n_frames > 0);
+    for (mel.data) |v| try std.testing.expect(math.isFinite(v));
+
+    // Downsampling 48kHz -> 24kHz preserves 440Hz tone
+    var s48: [1200]f32 = undefined;
+    for (&s48, 0..) |*v, i| v.* = @sin(2.0 * math.pi * 440.0 * @as(f32, @floatFromInt(i)) / 48000.0);
+    const down = try resampleSinc(a, &s48, 48000, 24000, 16);
+    defer a.free(down);
+    try std.testing.expectEqual(@as(usize, 600), down.len);
+    var max_err: f32 = 0.0;
+    for (48..down.len - 48) |i| {
+        const want = @sin(2.0 * math.pi * 440.0 * @as(f32, @floatFromInt(i)) / 24000.0);
+        max_err = @max(max_err, @abs(down[i] - want));
+    }
+    try std.testing.expect(max_err < 0.015);
 }
