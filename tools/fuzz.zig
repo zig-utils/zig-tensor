@@ -61,41 +61,41 @@ pub fn main(init: std.process.Init) !void {
 
         _ = tensor.formats.ggml.detectFormat(buf[0..len]);
 
-        // Quantizer & fused dot-product round-trip fuzzing
+        // Quantizer & fused dot-product round-trip fuzzing (including 256-elem Q4_K/Q6_K!)
         if ((iter & 15) == 0) {
-            var src: [64]f32 = undefined;
-            var x: [64]f32 = undefined;
+            var src: [256]f32 = undefined;
+            var x: [256]f32 = undefined;
             const scale: f32 = switch (iter & 48) {
                 0 => 1.0,
                 16 => 1e-4,
                 32 => 50.0,
                 else => 0.0,
             };
-            for (0..64) |i| {
+            for (0..256) |i| {
                 src[i] = (random.float(f32) * 2.0 - 1.0) * scale;
                 x[i] = (random.float(f32) * 2.0 - 1.0) * 2.0;
             }
-            var x_q8: [2 * 34]u8 = undefined;
+            var x_q8: [8 * 34]u8 = undefined;
             tensor.quant.quantizeRowQ8_0(&x, &x_q8);
-            const qtypes = [_]tensor.QuantType{ .f32, .f16, .bf16, .q8_0, .q4_0, .q4_1, .q5_0, .q5_1 };
+            const qtypes = [_]tensor.QuantType{ .f32, .f16, .bf16, .q8_0, .q4_0, .q4_1, .q5_0, .q5_1, .q4_k, .q6_k };
             const qt = qtypes[(iter >> 4) % qtypes.len];
-            var qbuf: [256]u8 = undefined;
-            var dq: [64]f32 = undefined;
+            var qbuf: [1024]u8 = undefined;
+            var dq: [256]f32 = undefined;
             try tensor.quant.quantizeRow(qt, &src, &qbuf);
-            const rb = qt.rowBytes(64);
+            const rb = qt.rowBytes(256);
             tensor.quant.dequantizeRow(qt, qbuf[0..rb], &dq);
             for (dq) |v| {
                 if (!std.math.isFinite(v)) return error.NonFiniteQuantOutput;
             }
             const d_f32 = tensor.quant.vecDot(qt, qbuf[0..rb], &x, null);
             if (!std.math.isFinite(d_f32)) return error.NonFiniteDotOutput;
-            if (qt == .q8_0 or qt == .q4_0 or qt == .q4_1 or qt == .q5_0 or qt == .q5_1) {
+            if (qt == .q8_0 or qt == .q4_0 or qt == .q4_1 or qt == .q5_0 or qt == .q5_1 or qt == .q4_k or qt == .q6_k) {
                 const d_q8 = tensor.quant.vecDot(qt, qbuf[0..rb], &x, &x_q8);
                 if (!std.math.isFinite(d_q8)) return error.NonFiniteDotOutput;
             }
         }
 
-        // Activations & spectral DSP fuzzing
+        // Activations, sampling, conv2d pooling, & spectral DSP fuzzing
         if ((iter & 31) == 0) {
             const n = 1 + random.uintLessThan(usize, 64);
             var vals: [64]f32 = undefined;
@@ -109,6 +109,19 @@ pub fn main(init: std.process.Init) !void {
             for (g[0..n]) |v| if (!std.math.isFinite(v)) return error.NonFiniteActivation;
             const flat = tensor.spectral.spectralFlatness(vals[0..n]);
             if (!std.math.isFinite(flat) or flat < 0.0 or flat > 1.0) return error.InvalidFlatness;
+            const rms = tensor.spectral.rmsEnergy(vals[0..n]);
+            const zcr = tensor.spectral.zeroCrossingRate(vals[0..n]);
+            if (!std.math.isFinite(rms) or !std.math.isFinite(zcr)) return error.InvalidDspMetric;
+            _ = tensor.spectral.trimSilence(vals[0..n], -30.0, 8);
+            var samp = vals;
+            const tok = try tensor.sampling.sampleToken(init.gpa, samp[0..n], .{
+                .temperature = 0.8,
+                .top_k = @min(n, 8),
+                .top_p = 0.9,
+                .min_p = 0.05,
+                .repetition_penalty = 1.1,
+            }, &.{0}, random);
+            if (tok >= n) return error.InvalidSampledToken;
             tensor.spectral.preEmphasisInplace(vals[0..n], 0.97);
             tensor.spectral.deEmphasisInplace(vals[0..n], 0.97);
             for (vals[0..n]) |v| if (!std.math.isFinite(v)) return error.NonFiniteEmphasis;
