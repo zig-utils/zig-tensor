@@ -59,15 +59,223 @@ export fn zt_sgemm_v1(
     beta: f32,
     c: ?[*]f32,
 ) Status {
-    if (m == 0 or n == 0 or k == 0) return .ok;
+    return zt_sgemm_ex_v1(0, 0, m, n, k, alpha, a, k, b, n, beta, c, n);
+}
+
+/// General row-major SGEMM with optional transposes and leading dimensions.
+export fn zt_sgemm_ex_v1(
+    trans_a: u8,
+    trans_b: u8,
+    m: usize,
+    n: usize,
+    k: usize,
+    alpha: f32,
+    a: ?[*]const f32,
+    lda: usize,
+    b: ?[*]const f32,
+    ldb: usize,
+    beta: f32,
+    c: ?[*]f32,
+    ldc: usize,
+) Status {
+    if (m == 0 or n == 0) return .ok;
+    const cp = c orelse return .invalid_argument;
+    const ta = trans_a != 0;
+    const tb = trans_b != 0;
+    const a_rows = if (ta) k else m;
+    const a_cols = if (ta) m else k;
+    const b_rows = if (tb) n else k;
+    const b_cols = if (tb) k else n;
+    if (ldc < n) return .invalid_argument;
+    if (k > 0 and (lda < a_cols or ldb < b_cols)) return .invalid_argument;
+    const c_len = std.math.mul(usize, m, ldc) catch return .invalid_argument;
+    if (k == 0) {
+        tensor.gemm.sgemm(ta, tb, m, n, 0, alpha, &.{}, lda, &.{}, ldb, beta, cp[0..c_len], ldc);
+        return .ok;
+    }
     const ap = a orelse return .invalid_argument;
     const bp = b orelse return .invalid_argument;
-    const cp = c orelse return .invalid_argument;
-    tensor.gemm.sgemm(false, false, m, n, k, alpha, ap[0 .. m * k], k, bp[0 .. k * n], n, beta, cp[0 .. m * n], n);
+    const a_len = std.math.mul(usize, a_rows, lda) catch return .invalid_argument;
+    const b_len = std.math.mul(usize, b_rows, ldb) catch return .invalid_argument;
+    tensor.gemm.sgemm(ta, tb, m, n, k, alpha, ap[0..a_len], lda, bp[0..b_len], ldb, beta, cp[0..c_len], ldc);
     return .ok;
 }
 
-test "C ABI capabilities, format detection, and SGEMM" {
+export fn zt_softmax_inplace_v1(x: ?[*]f32, n: usize) Status {
+    if (n == 0) return .ok;
+    const xp = x orelse return .invalid_argument;
+    tensor.ops.softmaxInplace(xp[0..n]);
+    return .ok;
+}
+
+export fn zt_log_softmax_inplace_v1(x: ?[*]f32, n: usize) Status {
+    if (n == 0) return .ok;
+    const xp = x orelse return .invalid_argument;
+    tensor.ops.logSoftmaxInplace(xp[0..n]);
+    return .ok;
+}
+
+export fn zt_gelu_inplace_v1(x: ?[*]f32, n: usize) Status {
+    if (n == 0) return .ok;
+    const xp = x orelse return .invalid_argument;
+    tensor.ops.geluInplace(xp[0..n]);
+    return .ok;
+}
+
+export fn zt_silu_inplace_v1(x: ?[*]f32, n: usize) Status {
+    if (n == 0) return .ok;
+    const xp = x orelse return .invalid_argument;
+    tensor.ops.siluInplace(xp[0..n]);
+    return .ok;
+}
+
+export fn zt_leaky_relu_inplace_v1(x: ?[*]f32, n: usize, negative_slope: f32) Status {
+    if (n == 0) return .ok;
+    const xp = x orelse return .invalid_argument;
+    tensor.tts_ops.leakyReluInplace(xp[0..n], negative_slope);
+    return .ok;
+}
+
+export fn zt_layer_norm_v1(
+    x: ?[*]const f32,
+    gamma: ?[*]const f32,
+    beta: ?[*]const f32,
+    y: ?[*]f32,
+    rows: usize,
+    d: usize,
+    eps: f32,
+) Status {
+    if (rows == 0 or d == 0) return .ok;
+    const xp = x orelse return .invalid_argument;
+    const gp = gamma orelse return .invalid_argument;
+    const yp = y orelse return .invalid_argument;
+    const total = std.math.mul(usize, rows, d) catch return .invalid_argument;
+    const beta_slice: []const f32 = if (beta) |bp| bp[0..d] else &.{};
+    tensor.ops.layerNorm(xp[0..total], gp[0..d], beta_slice, yp[0..total], rows, d, eps);
+    return .ok;
+}
+
+export fn zt_rms_norm_v1(
+    x: ?[*]const f32,
+    gamma: ?[*]const f32,
+    y: ?[*]f32,
+    rows: usize,
+    d: usize,
+    eps: f32,
+) Status {
+    if (rows == 0 or d == 0) return .ok;
+    const xp = x orelse return .invalid_argument;
+    const gp = gamma orelse return .invalid_argument;
+    const yp = y orelse return .invalid_argument;
+    const total = std.math.mul(usize, rows, d) catch return .invalid_argument;
+    tensor.ops.rmsNorm(xp[0..total], gp[0..d], yp[0..total], rows, d, eps);
+    return .ok;
+}
+
+/// Returns the required byte size for one row of `cols` elements in `ggml_type`, or `0` if invalid.
+export fn zt_quant_row_bytes_v1(ggml_type: u32, cols: usize) usize {
+    const qtype = tensor.QuantType.fromGgmlType(ggml_type) catch return 0;
+    if (cols % qtype.blockElements() != 0) return 0;
+    return qtype.rowBytes(cols);
+}
+
+export fn zt_quantize_row_v1(
+    ggml_type: u32,
+    src: ?[*]const f32,
+    cols: usize,
+    dst: ?[*]u8,
+    dst_len: usize,
+) Status {
+    const qtype = tensor.QuantType.fromGgmlType(ggml_type) catch return .invalid_format;
+    if (cols == 0) return .ok;
+    const sp = src orelse return .invalid_argument;
+    const dp = dst orelse return .invalid_argument;
+    tensor.quant.quantizeRow(qtype, sp[0..cols], dp[0..dst_len]) catch |err| return switch (err) {
+        error.UnsupportedQuantType => .invalid_format,
+        error.InvalidArgument => .invalid_argument,
+    };
+    return .ok;
+}
+
+export fn zt_dequantize_row_v1(
+    ggml_type: u32,
+    src: ?[*]const u8,
+    src_len: usize,
+    dst: ?[*]f32,
+    cols: usize,
+) Status {
+    const qtype = tensor.QuantType.fromGgmlType(ggml_type) catch return .invalid_format;
+    if (cols == 0) return .ok;
+    if (cols % qtype.blockElements() != 0) return .invalid_argument;
+    const need = qtype.rowBytes(cols);
+    if (src_len < need) return .invalid_argument;
+    const sp = src orelse return .invalid_argument;
+    const dp = dst orelse return .invalid_argument;
+    tensor.quant.dequantizeRow(qtype, sp[0..need], dp[0..cols]);
+    return .ok;
+}
+
+export fn zt_vec_dot_v1(
+    ggml_type: u32,
+    w_row: ?[*]const u8,
+    w_len: usize,
+    x: ?[*]const f32,
+    cols: usize,
+    out: ?*f32,
+) Status {
+    const qtype = tensor.QuantType.fromGgmlType(ggml_type) catch return .invalid_format;
+    const op = out orelse return .invalid_argument;
+    if (cols == 0) {
+        op.* = 0.0;
+        return .ok;
+    }
+    if (cols % qtype.blockElements() != 0) return .invalid_argument;
+    const need = qtype.rowBytes(cols);
+    if (w_len < need) return .invalid_argument;
+    const wp = w_row orelse return .invalid_argument;
+    const xp = x orelse return .invalid_argument;
+    op.* = tensor.quant.vecDot(qtype, wp[0..need], xp[0..cols], null);
+    return .ok;
+}
+
+export fn zt_cosine_similarity_v1(a: ?[*]const f32, b: ?[*]const f32, n: usize, out: ?*f32) Status {
+    const op = out orelse return .invalid_argument;
+    if (n == 0) {
+        op.* = 0.0;
+        return .ok;
+    }
+    const ap = a orelse return .invalid_argument;
+    const bp = b orelse return .invalid_argument;
+    op.* = tensor.autograd.cosineSimilarity(ap[0..n], bp[0..n]);
+    return .ok;
+}
+
+export fn zt_spectral_flatness_v1(mag: ?[*]const f32, n: usize, out: ?*f32) Status {
+    const op = out orelse return .invalid_argument;
+    if (n == 0) {
+        op.* = 0.0;
+        return .ok;
+    }
+    const mp = mag orelse return .invalid_argument;
+    op.* = tensor.spectral.spectralFlatness(mp[0..n]);
+    return .ok;
+}
+
+export fn zt_pre_emphasis_inplace_v1(x: ?[*]f32, n: usize, coeff: f32) Status {
+    if (n == 0) return .ok;
+    const xp = x orelse return .invalid_argument;
+    tensor.spectral.preEmphasisInplace(xp[0..n], coeff);
+    return .ok;
+}
+
+export fn zt_de_emphasis_inplace_v1(x: ?[*]f32, n: usize, coeff: f32) Status {
+    if (n == 0) return .ok;
+    const xp = x orelse return .invalid_argument;
+    tensor.spectral.deEmphasisInplace(xp[0..n], coeff);
+    return .ok;
+}
+
+test "C ABI capabilities, format detection, SGEMM, norms, quant, and DSP" {
     try std.testing.expect(zt_version_v1() >= 100);
     var caps = Capabilities{ .size = @sizeOf(Capabilities), .use_accelerate = 0, .use_metal = 0, .cpu_variant = 0, ._pad0 = 0, .max_workers = 0 };
     try std.testing.expectEqual(Status.ok, zt_capabilities_v1(&caps));
@@ -82,4 +290,51 @@ test "C ABI capabilities, format detection, and SGEMM" {
     try std.testing.expectApproxEqAbs(@as(f32, 22.0), c[1], 1e-5);
     try std.testing.expectApproxEqAbs(@as(f32, 43.0), c[2], 1e-5);
     try std.testing.expectApproxEqAbs(@as(f32, 50.0), c[3], 1e-5);
+
+    // Transposed SGEMM: A @ B^T
+    try std.testing.expectEqual(Status.ok, zt_sgemm_ex_v1(0, 1, 2, 2, 2, 1.0, &a, 2, &b, 2, 0.0, &c, 2));
+    try std.testing.expectApproxEqAbs(@as(f32, 17.0), c[0], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 53.0), c[3], 1e-5);
+
+    // Softmax, GELU, SiLU, LeakyReLU
+    var sm = [_]f32{ 1.0, 2.0, 3.0 };
+    try std.testing.expectEqual(Status.ok, zt_softmax_inplace_v1(&sm, sm.len));
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), sm[0] + sm[1] + sm[2], 1e-5);
+    var act = [_]f32{ -2.0, 0.0, 2.0 };
+    try std.testing.expectEqual(Status.ok, zt_leaky_relu_inplace_v1(&act, act.len, 0.1));
+    try std.testing.expectApproxEqAbs(@as(f32, -0.2), act[0], 1e-5);
+
+    // LayerNorm & RMSNorm
+    const x = [_]f32{ 3.0, 4.0, 0.0, 0.0 };
+    const gamma = [_]f32{ 1.0, 1.0, 1.0, 1.0 };
+    var y: [4]f32 = undefined;
+    try std.testing.expectEqual(Status.ok, zt_rms_norm_v1(&x, &gamma, &y, 1, 4, 1e-6));
+    try std.testing.expectApproxEqAbs(@as(f32, 1.2), y[0], 1e-4);
+
+    // Quantize / Dequantize / VecDot (Q8_0 = 8)
+    try std.testing.expectEqual(@as(usize, 34), zt_quant_row_bytes_v1(8, 32));
+    var row: [32]f32 = undefined;
+    for (&row, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i)) * 0.1;
+    var qbuf: [34]u8 = undefined;
+    var dq: [32]f32 = undefined;
+    try std.testing.expectEqual(Status.ok, zt_quantize_row_v1(8, &row, 32, &qbuf, qbuf.len));
+    try std.testing.expectEqual(Status.ok, zt_dequantize_row_v1(8, &qbuf, qbuf.len, &dq, 32));
+    for (row, dq) |want, got| try std.testing.expectApproxEqAbs(want, got, 0.05);
+    var dot: f32 = 0.0;
+    try std.testing.expectEqual(Status.ok, zt_vec_dot_v1(8, &qbuf, qbuf.len, &row, 32, &dot));
+    try std.testing.expect(dot > 100.0);
+
+    // Cosine similarity & DSP
+    var sim: f32 = 0.0;
+    try std.testing.expectEqual(Status.ok, zt_cosine_similarity_v1(&a, &a, a.len, &sim));
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), sim, 1e-5);
+    var flat: f32 = 0.0;
+    const ones = [_]f32{ 1, 1, 1, 1 };
+    try std.testing.expectEqual(Status.ok, zt_spectral_flatness_v1(&ones, ones.len, &flat));
+    try std.testing.expect(flat > 0.99);
+    var sig = [_]f32{ 0.2, -0.5, 0.8, 0.1 };
+    const orig = sig;
+    try std.testing.expectEqual(Status.ok, zt_pre_emphasis_inplace_v1(&sig, sig.len, 0.97));
+    try std.testing.expectEqual(Status.ok, zt_de_emphasis_inplace_v1(&sig, sig.len, 0.97));
+    for (orig, sig) |want, got| try std.testing.expectApproxEqAbs(want, got, 1e-5);
 }

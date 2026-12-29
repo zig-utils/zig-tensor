@@ -22,5 +22,38 @@ int main(void) {
   if (zt_sgemm_v1(2, 2, 2, 1.0f, a, b, 0.0f, c) != ZT_OK) return 5;
   if (fabsf(c[0] - 19.0f) > 1e-4f || fabsf(c[3] - 50.0f) > 1e-4f) return 6;
   if (zt_sgemm_v1(2, 2, 2, 1.0f, NULL, b, 0.0f, c) != ZT_INVALID_ARGUMENT) return 7;
+
+  if (zt_sgemm_ex_v1(0, 1, 2, 2, 2, 1.0f, a, 2, b, 2, 0.0f, c, 2) != ZT_OK) return 8;
+  if (fabsf(c[0] - 17.0f) > 1e-4f || fabsf(c[3] - 53.0f) > 1e-4f) return 9;
+
+  float sm[3] = {1.0f, 2.0f, 3.0f};
+  if (zt_softmax_inplace_v1(sm, 3) != ZT_OK) return 10;
+  if (fabsf(sm[0] + sm[1] + sm[2] - 1.0f) > 1e-4f) return 11;
+
+  const float x[4] = {3.0f, 4.0f, 0.0f, 0.0f};
+  const float g[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+  float y[4] = {0};
+  if (zt_rms_norm_v1(x, g, y, 1, 4, 1e-6f) != ZT_OK) return 12;
+  if (fabsf(y[0] - 1.2f) > 1e-3f) return 13;
+
+  if (zt_quant_row_bytes_v1(ZT_QUANT_Q8_0, 32) != 34) return 14;
+  float row[32];
+  for (size_t i = 0; i < 32; ++i) row[i] = (float)i * 0.1f;
+  uint8_t qbuf[34];
+  float dq[32];
+  if (zt_quantize_row_v1(ZT_QUANT_Q8_0, row, 32, qbuf, sizeof qbuf) != ZT_OK) return 15;
+  if (zt_dequantize_row_v1(ZT_QUANT_Q8_0, qbuf, sizeof qbuf, dq, 32) != ZT_OK) return 16;
+  float dot = 0.0f;
+  if (zt_vec_dot_v1(ZT_QUANT_Q8_0, qbuf, sizeof qbuf, row, 32, &dot) != ZT_OK) return 17;
+  if (dot < 100.0f) return 18;
+
+  float sim = 0.0f;
+  if (zt_cosine_similarity_v1(a, a, 4, &sim) != ZT_OK || fabsf(sim - 1.0f) > 1e-4f) return 19;
+
+  float sig[4] = {0.2f, -0.5f, 0.8f, 0.1f};
+  if (zt_pre_emphasis_inplace_v1(sig, 4, 0.97f) != ZT_OK) return 20;
+  if (zt_de_emphasis_inplace_v1(sig, 4, 0.97f) != ZT_OK) return 21;
+  if (fabsf(sig[2] - 0.8f) > 1e-4f) return 22;
+
   return 0;
 }

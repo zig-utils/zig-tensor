@@ -21,6 +21,22 @@ typedef enum zt_status_t {
   ZT_OUT_OF_MEMORY = 3
 } zt_status_t;
 
+typedef enum zt_quant_type_t {
+  ZT_QUANT_F32 = 0,
+  ZT_QUANT_F16 = 1,
+  ZT_QUANT_Q4_0 = 2,
+  ZT_QUANT_Q4_1 = 3,
+  ZT_QUANT_Q5_0 = 6,
+  ZT_QUANT_Q5_1 = 7,
+  ZT_QUANT_Q8_0 = 8,
+  ZT_QUANT_Q2_K = 10,
+  ZT_QUANT_Q3_K = 11,
+  ZT_QUANT_Q4_K = 12,
+  ZT_QUANT_Q5_K = 13,
+  ZT_QUANT_Q6_K = 14,
+  ZT_QUANT_BF16 = 30
+} zt_quant_type_t;
+
 typedef struct zt_capabilities_t {
   uint32_t size;
   uint8_t use_accelerate;
@@ -33,6 +49,7 @@ typedef struct zt_capabilities_t {
 uint32_t zt_version_v1(void);
 zt_status_t zt_capabilities_v1(zt_capabilities_t *out);
 uint32_t zt_detect_format_v1(const uint8_t *data, size_t len);
+
 zt_status_t zt_sgemm_v1(
     size_t m,
     size_t n,
@@ -42,6 +59,70 @@ zt_status_t zt_sgemm_v1(
     const float *b,
     float beta,
     float *c);
+
+zt_status_t zt_sgemm_ex_v1(
+    uint8_t trans_a,
+    uint8_t trans_b,
+    size_t m,
+    size_t n,
+    size_t k,
+    float alpha,
+    const float *a,
+    size_t lda,
+    const float *b,
+    size_t ldb,
+    float beta,
+    float *c,
+    size_t ldc);
+
+zt_status_t zt_softmax_inplace_v1(float *x, size_t n);
+zt_status_t zt_log_softmax_inplace_v1(float *x, size_t n);
+zt_status_t zt_gelu_inplace_v1(float *x, size_t n);
+zt_status_t zt_silu_inplace_v1(float *x, size_t n);
+zt_status_t zt_leaky_relu_inplace_v1(float *x, size_t n, float negative_slope);
+
+zt_status_t zt_layer_norm_v1(
+    const float *x,
+    const float *gamma,
+    const float *beta,
+    float *y,
+    size_t rows,
+    size_t d,
+    float eps);
+
+zt_status_t zt_rms_norm_v1(
+    const float *x,
+    const float *gamma,
+    float *y,
+    size_t rows,
+    size_t d,
+    float eps);
+
+size_t zt_quant_row_bytes_v1(uint32_t ggml_type, size_t cols);
+zt_status_t zt_quantize_row_v1(
+    uint32_t ggml_type,
+    const float *src,
+    size_t cols,
+    uint8_t *dst,
+    size_t dst_len);
+zt_status_t zt_dequantize_row_v1(
+    uint32_t ggml_type,
+    const uint8_t *src,
+    size_t src_len,
+    float *dst,
+    size_t cols);
+zt_status_t zt_vec_dot_v1(
+    uint32_t ggml_type,
+    const uint8_t *w_row,
+    size_t w_len,
+    const float *x,
+    size_t cols,
+    float *out);
+
+zt_status_t zt_cosine_similarity_v1(const float *a, const float *b, size_t n, float *out);
+zt_status_t zt_spectral_flatness_v1(const float *mag, size_t n, float *out);
+zt_status_t zt_pre_emphasis_inplace_v1(float *x, size_t n, float coeff);
+zt_status_t zt_de_emphasis_inplace_v1(float *x, size_t n, float coeff);
 
 #ifdef __cplusplus
 }

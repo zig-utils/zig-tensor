@@ -38,6 +38,43 @@ const symbols = {
     args: [FFIType.u64, FFIType.u64, FFIType.u64, FFIType.f32, FFIType.ptr, FFIType.ptr, FFIType.f32, FFIType.ptr],
     returns: FFIType.i32,
   },
+  zt_sgemm_ex_v1: {
+    args: [
+      FFIType.u8, FFIType.u8, FFIType.u64, FFIType.u64, FFIType.u64, FFIType.f32,
+      FFIType.ptr, FFIType.u64, FFIType.ptr, FFIType.u64, FFIType.f32, FFIType.ptr, FFIType.u64,
+    ],
+    returns: FFIType.i32,
+  },
+  zt_softmax_inplace_v1: { args: [FFIType.ptr, FFIType.u64], returns: FFIType.i32 },
+  zt_log_softmax_inplace_v1: { args: [FFIType.ptr, FFIType.u64], returns: FFIType.i32 },
+  zt_gelu_inplace_v1: { args: [FFIType.ptr, FFIType.u64], returns: FFIType.i32 },
+  zt_silu_inplace_v1: { args: [FFIType.ptr, FFIType.u64], returns: FFIType.i32 },
+  zt_leaky_relu_inplace_v1: { args: [FFIType.ptr, FFIType.u64, FFIType.f32], returns: FFIType.i32 },
+  zt_layer_norm_v1: {
+    args: [FFIType.ptr, FFIType.ptr, FFIType.ptr, FFIType.ptr, FFIType.u64, FFIType.u64, FFIType.f32],
+    returns: FFIType.i32,
+  },
+  zt_rms_norm_v1: {
+    args: [FFIType.ptr, FFIType.ptr, FFIType.ptr, FFIType.u64, FFIType.u64, FFIType.f32],
+    returns: FFIType.i32,
+  },
+  zt_quant_row_bytes_v1: { args: [FFIType.u32, FFIType.u64], returns: FFIType.u64 },
+  zt_quantize_row_v1: {
+    args: [FFIType.u32, FFIType.ptr, FFIType.u64, FFIType.ptr, FFIType.u64],
+    returns: FFIType.i32,
+  },
+  zt_dequantize_row_v1: {
+    args: [FFIType.u32, FFIType.ptr, FFIType.u64, FFIType.ptr, FFIType.u64],
+    returns: FFIType.i32,
+  },
+  zt_vec_dot_v1: {
+    args: [FFIType.u32, FFIType.ptr, FFIType.u64, FFIType.ptr, FFIType.u64, FFIType.ptr],
+    returns: FFIType.i32,
+  },
+  zt_cosine_similarity_v1: { args: [FFIType.ptr, FFIType.ptr, FFIType.u64, FFIType.ptr], returns: FFIType.i32 },
+  zt_spectral_flatness_v1: { args: [FFIType.ptr, FFIType.u64, FFIType.ptr], returns: FFIType.i32 },
+  zt_pre_emphasis_inplace_v1: { args: [FFIType.ptr, FFIType.u64, FFIType.f32], returns: FFIType.i32 },
+  zt_de_emphasis_inplace_v1: { args: [FFIType.ptr, FFIType.u64, FFIType.f32], returns: FFIType.i32 },
 } as const
 
 function load() {
@@ -52,12 +89,32 @@ function load() {
 const lib = load()
 
 export const Status = { ok: 0, invalidArgument: 1, invalidFormat: 2, outOfMemory: 3 } as const
+export const QuantType = {
+  f32: 0,
+  f16: 1,
+  q4_0: 2,
+  q4_1: 3,
+  q5_0: 6,
+  q5_1: 7,
+  q8_0: 8,
+  q2_k: 10,
+  q3_k: 11,
+  q4_k: 12,
+  q5_k: 13,
+  q6_k: 14,
+  bf16: 30,
+} as const
+export type QuantTypeId = (typeof QuantType)[keyof typeof QuantType]
 export type ModelFormat = 'unknown' | 'safetensors' | 'gguf' | 'ggml'
 
 export class TensorError extends Error {
   constructor(public readonly status: number) {
     super(`zig-tensor call failed with status ${status}`)
   }
+}
+
+function check(rc: number): void {
+  if (rc !== Status.ok) throw new TensorError(rc)
 }
 
 export function version(): number {
@@ -75,8 +132,7 @@ export function capabilities(): Capabilities {
   const buf = new ArrayBuffer(12)
   const view = new DataView(buf)
   view.setUint32(0, 12, true)
-  const rc = lib.symbols.zt_capabilities_v1(ptr(new Uint8Array(buf)))
-  if (rc !== Status.ok) throw new TensorError(rc)
+  check(lib.symbols.zt_capabilities_v1(ptr(new Uint8Array(buf))))
   return {
     useAccelerate: view.getUint8(4) !== 0,
     useMetal: view.getUint8(5) !== 0,
@@ -93,7 +149,109 @@ export function detectFormat(bytes: Uint8Array): ModelFormat {
 
 export function sgemm(m: number, n: number, k: number, a: Float32Array, b: Float32Array, c = new Float32Array(m * n), alpha = 1, beta = 0): Float32Array {
   if (a.length < m * k || b.length < k * n || c.length < m * n) throw new TensorError(Status.invalidArgument)
-  const rc = lib.symbols.zt_sgemm_v1(m, n, k, alpha, ptr(a), ptr(b), beta, ptr(c))
-  if (rc !== Status.ok) throw new TensorError(rc)
+  check(lib.symbols.zt_sgemm_v1(m, n, k, alpha, ptr(a), ptr(b), beta, ptr(c)))
   return c
+}
+
+export function sgemmEx(
+  transA: boolean,
+  transB: boolean,
+  m: number,
+  n: number,
+  k: number,
+  a: Float32Array,
+  lda: number,
+  b: Float32Array,
+  ldb: number,
+  c = new Float32Array(m * n),
+  ldc = n,
+  alpha = 1,
+  beta = 0,
+): Float32Array {
+  check(lib.symbols.zt_sgemm_ex_v1(transA ? 1 : 0, transB ? 1 : 0, m, n, k, alpha, ptr(a), lda, ptr(b), ldb, beta, ptr(c), ldc))
+  return c
+}
+
+export function softmaxInplace(x: Float32Array): Float32Array {
+  if (x.length > 0) check(lib.symbols.zt_softmax_inplace_v1(ptr(x), x.length))
+  return x
+}
+
+export function logSoftmaxInplace(x: Float32Array): Float32Array {
+  if (x.length > 0) check(lib.symbols.zt_log_softmax_inplace_v1(ptr(x), x.length))
+  return x
+}
+
+export function geluInplace(x: Float32Array): Float32Array {
+  if (x.length > 0) check(lib.symbols.zt_gelu_inplace_v1(ptr(x), x.length))
+  return x
+}
+
+export function siluInplace(x: Float32Array): Float32Array {
+  if (x.length > 0) check(lib.symbols.zt_silu_inplace_v1(ptr(x), x.length))
+  return x
+}
+
+export function leakyReluInplace(x: Float32Array, negativeSlope = 0.01): Float32Array {
+  if (x.length > 0) check(lib.symbols.zt_leaky_relu_inplace_v1(ptr(x), x.length, negativeSlope))
+  return x
+}
+
+export function layerNorm(x: Float32Array, gamma: Float32Array, beta: Float32Array | null, rows: number, d: number, eps = 1e-5, y = new Float32Array(rows * d)): Float32Array {
+  if (x.length < rows * d || gamma.length < d || y.length < rows * d || (beta && beta.length < d)) throw new TensorError(Status.invalidArgument)
+  if (rows > 0 && d > 0) check(lib.symbols.zt_layer_norm_v1(ptr(x), ptr(gamma), beta ? ptr(beta) : null, ptr(y), rows, d, eps))
+  return y
+}
+
+export function rmsNorm(x: Float32Array, gamma: Float32Array, rows: number, d: number, eps = 1e-5, y = new Float32Array(rows * d)): Float32Array {
+  if (x.length < rows * d || gamma.length < d || y.length < rows * d) throw new TensorError(Status.invalidArgument)
+  if (rows > 0 && d > 0) check(lib.symbols.zt_rms_norm_v1(ptr(x), ptr(gamma), ptr(y), rows, d, eps))
+  return y
+}
+
+export function quantRowBytes(qtype: QuantTypeId, cols: number): number {
+  return Number(lib.symbols.zt_quant_row_bytes_v1(qtype, cols))
+}
+
+export function quantizeRow(qtype: QuantTypeId, src: Float32Array): Uint8Array {
+  const byteLen = quantRowBytes(qtype, src.length)
+  if (byteLen === 0 && src.length > 0) throw new TensorError(Status.invalidArgument)
+  const dst = new Uint8Array(byteLen)
+  if (src.length > 0) check(lib.symbols.zt_quantize_row_v1(qtype, ptr(src), src.length, ptr(dst), dst.length))
+  return dst
+}
+
+export function dequantizeRow(qtype: QuantTypeId, src: Uint8Array, cols: number): Float32Array {
+  const dst = new Float32Array(cols)
+  if (cols > 0) check(lib.symbols.zt_dequantize_row_v1(qtype, ptr(src), src.length, ptr(dst), cols))
+  return dst
+}
+
+export function vecDot(qtype: QuantTypeId, wRow: Uint8Array, x: Float32Array): number {
+  const out = new Float32Array(1)
+  if (x.length > 0) check(lib.symbols.zt_vec_dot_v1(qtype, ptr(wRow), wRow.length, ptr(x), x.length, ptr(out)))
+  return out[0]!
+}
+
+export function cosineSimilarity(a: Float32Array, b: Float32Array): number {
+  if (a.length !== b.length) throw new TensorError(Status.invalidArgument)
+  const out = new Float32Array(1)
+  if (a.length > 0) check(lib.symbols.zt_cosine_similarity_v1(ptr(a), ptr(b), a.length, ptr(out)))
+  return out[0]!
+}
+
+export function spectralFlatness(mag: Float32Array): number {
+  const out = new Float32Array(1)
+  if (mag.length > 0) check(lib.symbols.zt_spectral_flatness_v1(ptr(mag), mag.length, ptr(out)))
+  return out[0]!
+}
+
+export function preEmphasisInplace(x: Float32Array, coeff = 0.97): Float32Array {
+  if (x.length > 0) check(lib.symbols.zt_pre_emphasis_inplace_v1(ptr(x), x.length, coeff))
+  return x
+}
+
+export function deEmphasisInplace(x: Float32Array, coeff = 0.97): Float32Array {
+  if (x.length > 0) check(lib.symbols.zt_de_emphasis_inplace_v1(ptr(x), x.length, coeff))
+  return x
 }
