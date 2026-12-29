@@ -3,11 +3,15 @@ import { describe, expect, it } from 'bun:test'
 import {
   argmax,
   batchNorm2dInplace,
+  bceWithLogitsLossAndGrad,
   capabilities,
+  conv2dOutDim,
   cosineSimilarity,
   deEmphasisInplace,
   dequantizeRow,
   detectFormat,
+  fadeInOutInplace,
+  geluApproxInplace,
   geluInplace,
   layerNorm,
   leakyReluInplace,
@@ -22,7 +26,9 @@ import {
   sgemm,
   sgemmEx,
   siluInplace,
+  softmaxEntropy,
   softmaxInplace,
+  spectralCentroid,
   spectralFlatness,
   transpose2D,
   vecDot,
@@ -43,8 +49,9 @@ describe('zig-tensor Bun FFI', () => {
     expect(caps.maxWorkers).toBeGreaterThanOrEqual(1)
   })
 
-  it('detects GGUF and unknown headers', () => {
+  it('detects GGUF, NPY, and unknown headers', () => {
     expect(detectFormat(new Uint8Array([0x47, 0x47, 0x55, 0x46, 3, 0, 0, 0]))).toBe('gguf')
+    expect(detectFormat(new Uint8Array([0x93, 0x4e, 0x55, 0x4d, 0x50, 0x59, 1, 0, 0, 0]))).toBe('npy')
     expect(detectFormat(new Uint8Array([1, 2, 3, 4]))).toBe('unknown')
   })
 
@@ -94,6 +101,11 @@ describe('zig-tensor Bun FFI', () => {
     expect(q4k.length).toBe(144)
     const dq4k = dequantizeRow(QuantType.q4_k, q4k, 256)
     expect(dq4k[10]!).toBeCloseTo(row256[10]!, 1)
+
+    const q5k = quantizeRow(QuantType.q5_k, row256)
+    expect(q5k.length).toBe(176)
+    const dq5k = dequantizeRow(QuantType.q5_k, q5k, 256)
+    expect(dq5k[10]!).toBeCloseTo(row256[10]!, 1)
   })
 
   it('computes cosine similarity, matrix utilities, BatchNorm2d, and audio DSP primitives', () => {
@@ -117,5 +129,22 @@ describe('zig-tensor Bun FFI', () => {
     expect(zeroCrossingRate(audio)).toBeCloseTo(1, 5)
     expect(peakNormalizeInplace(audio, 1.0)).toBeCloseTo(0.5, 5)
     expect(audio[0]!).toBeCloseTo(1, 5)
+
+    const ga = geluApproxInplace(new Float32Array([0, 1]))
+    expect(ga[1]!).toBeCloseTo(0.8412, 3)
+
+    const fade = fadeInOutInplace(new Float32Array([1, 1, 1, 1, 1, 1]), 2, 2)
+    expect(fade[0]!).toBeCloseTo(0, 5)
+    expect(fade[3]!).toBeCloseTo(1, 5)
+    expect(fade[5]!).toBeCloseTo(0, 5)
+
+    const spec = new Float32Array(33)
+    spec[4] = 1
+    expect(spectralCentroid(spec, 16000, 64)).toBeCloseTo(1000, 2)
+
+    expect(softmaxEntropy(new Float32Array([0, 0, 0, 0]))).toBeCloseTo(Math.log(4), 5)
+    const bce = bceWithLogitsLossAndGrad(new Float32Array([0, 0]), new Float32Array([1, 0]))
+    expect(bce.loss).toBeCloseTo(Math.log(2), 5)
+    expect(conv2dOutDim(28, 3, 2, 1, 1)).toBe(14)
   })
 })

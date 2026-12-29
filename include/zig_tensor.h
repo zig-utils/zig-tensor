@@ -140,6 +140,23 @@ zt_status_t zt_rms_energy_v1(const float *pcm, size_t n, float *out);
 zt_status_t zt_zero_crossing_rate_v1(const float *pcm, size_t n, float *out);
 zt_status_t zt_peak_normalize_inplace_v1(float *pcm, size_t n, float target_peak, float *out_orig_peak);
 
+zt_status_t zt_gelu_approx_inplace_v1(float *x, size_t n);
+zt_status_t zt_fade_in_out_inplace_v1(float *pcm, size_t n, size_t fade_in, size_t fade_out);
+zt_status_t zt_spectral_centroid_v1(
+    const float *mag,
+    size_t n,
+    uint32_t sample_rate,
+    size_t n_fft,
+    float *out);
+zt_status_t zt_softmax_entropy_v1(const float *logits, size_t n, float *out);
+zt_status_t zt_bce_with_logits_loss_v1(
+    const float *logits,
+    const float *targets,
+    float *grad_out,
+    size_t n,
+    float *out_loss);
+size_t zt_conv2d_out_dim_v1(size_t in_size, size_t kernel, size_t stride, size_t pad, size_t dilation);
+
 #ifdef __cplusplus
 }
 #endif

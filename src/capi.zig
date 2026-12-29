@@ -361,6 +361,65 @@ export fn zt_peak_normalize_inplace_v1(pcm: ?[*]f32, n: usize, target_peak: f32,
     return .ok;
 }
 
+export fn zt_gelu_approx_inplace_v1(x: ?[*]f32, n: usize) Status {
+    if (n == 0) return .ok;
+    const xp = x orelse return .invalid_argument;
+    tensor.ops.geluApproxInplace(xp[0..n]);
+    return .ok;
+}
+
+export fn zt_fade_in_out_inplace_v1(pcm: ?[*]f32, n: usize, fade_in: usize, fade_out: usize) Status {
+    if (n == 0) return .ok;
+    const pp = pcm orelse return .invalid_argument;
+    tensor.spectral.fadeInOutInplace(pp[0..n], fade_in, fade_out);
+    return .ok;
+}
+
+export fn zt_spectral_centroid_v1(mag: ?[*]const f32, n: usize, sample_rate: u32, n_fft: usize, out: ?*f32) Status {
+    const op = out orelse return .invalid_argument;
+    if (n == 0 or sample_rate == 0 or n_fft == 0) {
+        op.* = 0.0;
+        return .ok;
+    }
+    const mp = mag orelse return .invalid_argument;
+    op.* = tensor.spectral.spectralCentroid(mp[0..n], sample_rate, n_fft);
+    return .ok;
+}
+
+export fn zt_softmax_entropy_v1(logits: ?[*]const f32, n: usize, out: ?*f32) Status {
+    const op = out orelse return .invalid_argument;
+    if (n == 0) {
+        op.* = 0.0;
+        return .ok;
+    }
+    const lp = logits orelse return .invalid_argument;
+    op.* = tensor.sampling.softmaxEntropy(lp[0..n]);
+    return .ok;
+}
+
+export fn zt_bce_with_logits_loss_v1(
+    logits: ?[*]const f32,
+    targets: ?[*]const f32,
+    grad_out: ?[*]f32,
+    n: usize,
+    out_loss: ?*f32,
+) Status {
+    const ol = out_loss orelse return .invalid_argument;
+    if (n == 0) {
+        ol.* = 0.0;
+        return .ok;
+    }
+    const lp = logits orelse return .invalid_argument;
+    const tp = targets orelse return .invalid_argument;
+    const gp = grad_out orelse return .invalid_argument;
+    ol.* = tensor.autograd.bceWithLogitsLossAndGrad(lp[0..n], tp[0..n], gp[0..n]);
+    return .ok;
+}
+
+export fn zt_conv2d_out_dim_v1(in_size: usize, kernel: usize, stride: usize, pad: usize, dilation: usize) usize {
+    return tensor.conv2d.conv2dOutDim(in_size, kernel, stride, pad, dilation);
+}
+
 test "C ABI capabilities, format detection, SGEMM, norms, quant, and DSP" {
     try std.testing.expect(zt_version_v1() >= 100);
     var caps = Capabilities{ .size = @sizeOf(Capabilities), .use_accelerate = 0, .use_metal = 0, .cpu_variant = 0, ._pad0 = 0, .max_workers = 0 };
@@ -453,4 +512,36 @@ test "C ABI capabilities, format detection, SGEMM, norms, quant, and DSP" {
     try std.testing.expectEqual(Status.ok, zt_peak_normalize_inplace_v1(&audio, audio.len, 1.0, &peak_v));
     try std.testing.expectApproxEqAbs(@as(f32, 0.5), peak_v, 1e-5);
     try std.testing.expectApproxEqAbs(@as(f32, 1.0), audio[0], 1e-5);
+
+    // Wave 3 exports: NPY detect, Q5_K quant, GELU approx, fade, centroid, entropy, BCE, conv2dOutDim
+    try std.testing.expectEqual(@as(u32, 4), zt_detect_format_v1("\x93NUMPY\x01\x00\x00\x00", 10));
+    try std.testing.expectEqual(@as(usize, 176), zt_quant_row_bytes_v1(13, 256));
+    var ga = [_]f32{ 0.0, 1.0 };
+    try std.testing.expectEqual(Status.ok, zt_gelu_approx_inplace_v1(&ga, ga.len));
+    try std.testing.expectApproxEqAbs(@as(f32, 0.8412), ga[1], 2e-3);
+
+    var fade = [_]f32{ 1.0, 1.0, 1.0, 1.0, 1.0, 1.0 };
+    try std.testing.expectEqual(Status.ok, zt_fade_in_out_inplace_v1(&fade, fade.len, 2, 2));
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), fade[0], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), fade[3], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), fade[5], 1e-5);
+
+    var spec: [33]f32 = @splat(0.0);
+    spec[4] = 1.0;
+    var cent: f32 = 0.0;
+    try std.testing.expectEqual(Status.ok, zt_spectral_centroid_v1(&spec, spec.len, 16000, 64, &cent));
+    try std.testing.expectApproxEqAbs(@as(f32, 1000.0), cent, 1e-3);
+
+    const unif = [_]f32{ 0.0, 0.0, 0.0, 0.0 };
+    var ent: f32 = 0.0;
+    try std.testing.expectEqual(Status.ok, zt_softmax_entropy_v1(&unif, unif.len, &ent));
+    try std.testing.expectApproxEqAbs(@log(@as(f32, 4.0)), ent, 1e-5);
+
+    const bce_l = [_]f32{ 0.0, 0.0 };
+    const bce_t = [_]f32{ 1.0, 0.0 };
+    var bce_g: [2]f32 = undefined;
+    var bce_loss: f32 = 0.0;
+    try std.testing.expectEqual(Status.ok, zt_bce_with_logits_loss_v1(&bce_l, &bce_t, &bce_g, 2, &bce_loss));
+    try std.testing.expectApproxEqAbs(@log(@as(f32, 2.0)), bce_loss, 1e-5);
+    try std.testing.expectEqual(@as(usize, 14), zt_conv2d_out_dim_v1(28, 3, 2, 1, 1));
 }

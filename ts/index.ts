@@ -85,6 +85,21 @@ const symbols = {
   zt_rms_energy_v1: { args: [FFIType.ptr, FFIType.u64, FFIType.ptr], returns: FFIType.i32 },
   zt_zero_crossing_rate_v1: { args: [FFIType.ptr, FFIType.u64, FFIType.ptr], returns: FFIType.i32 },
   zt_peak_normalize_inplace_v1: { args: [FFIType.ptr, FFIType.u64, FFIType.f32, FFIType.ptr], returns: FFIType.i32 },
+  zt_gelu_approx_inplace_v1: { args: [FFIType.ptr, FFIType.u64], returns: FFIType.i32 },
+  zt_fade_in_out_inplace_v1: { args: [FFIType.ptr, FFIType.u64, FFIType.u64, FFIType.u64], returns: FFIType.i32 },
+  zt_spectral_centroid_v1: {
+    args: [FFIType.ptr, FFIType.u64, FFIType.u32, FFIType.u64, FFIType.ptr],
+    returns: FFIType.i32,
+  },
+  zt_softmax_entropy_v1: { args: [FFIType.ptr, FFIType.u64, FFIType.ptr], returns: FFIType.i32 },
+  zt_bce_with_logits_loss_v1: {
+    args: [FFIType.ptr, FFIType.ptr, FFIType.ptr, FFIType.u64, FFIType.ptr],
+    returns: FFIType.i32,
+  },
+  zt_conv2d_out_dim_v1: {
+    args: [FFIType.u64, FFIType.u64, FFIType.u64, FFIType.u64, FFIType.u64],
+    returns: FFIType.u64,
+  },
 } as const
 
 function load() {
@@ -318,4 +333,41 @@ export function peakNormalizeInplace(pcm: Float32Array, targetPeak = 0.95): numb
   const out = new Float32Array(1)
   if (pcm.length > 0) check(lib.symbols.zt_peak_normalize_inplace_v1(ptr(pcm), pcm.length, targetPeak, ptr(out)))
   return out[0]!
+}
+
+export function geluApproxInplace(x: Float32Array): Float32Array {
+  if (x.length > 0) check(lib.symbols.zt_gelu_approx_inplace_v1(ptr(x), x.length))
+  return x
+}
+
+export function fadeInOutInplace(pcm: Float32Array, fadeIn: number, fadeOut: number): Float32Array {
+  if (pcm.length > 0) check(lib.symbols.zt_fade_in_out_inplace_v1(ptr(pcm), pcm.length, fadeIn, fadeOut))
+  return pcm
+}
+
+export function spectralCentroid(mag: Float32Array, sampleRate: number, nFft: number): number {
+  const out = new Float32Array(1)
+  if (mag.length > 0) check(lib.symbols.zt_spectral_centroid_v1(ptr(mag), mag.length, sampleRate, nFft, ptr(out)))
+  return out[0]!
+}
+
+export function softmaxEntropy(logits: Float32Array): number {
+  const out = new Float32Array(1)
+  if (logits.length > 0) check(lib.symbols.zt_softmax_entropy_v1(ptr(logits), logits.length, ptr(out)))
+  return out[0]!
+}
+
+export function bceWithLogitsLossAndGrad(
+  logits: Float32Array,
+  targets: Float32Array,
+  gradOut = new Float32Array(logits.length),
+): { loss: number; grad: Float32Array } {
+  if (logits.length !== targets.length || gradOut.length < logits.length) throw new TensorError(Status.invalidArgument)
+  const out = new Float32Array(1)
+  if (logits.length > 0) check(lib.symbols.zt_bce_with_logits_loss_v1(ptr(logits), ptr(targets), ptr(gradOut), logits.length, ptr(out)))
+  return { loss: out[0]!, grad: gradOut }
+}
+
+export function conv2dOutDim(inSize: number, kernel: number, stride = 1, pad = 0, dilation = 1): number {
+  return Number(lib.symbols.zt_conv2d_out_dim_v1(inSize, kernel, stride, pad, dilation))
 }

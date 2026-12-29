@@ -71,5 +71,32 @@ int main(void) {
   if (zt_zero_crossing_rate_v1(audio, 4, &zcr) != ZT_OK || fabsf(zcr - 1.0f) > 1e-4f) return 27;
   if (zt_peak_normalize_inplace_v1(audio, 4, 1.0f, &orig_peak) != ZT_OK || fabsf(orig_peak - 0.5f) > 1e-4f) return 28;
 
+  const uint8_t npy_hdr[10] = {0x93, 'N', 'U', 'M', 'P', 'Y', 1, 0, 0, 0};
+  if (zt_detect_format_v1(npy_hdr, sizeof npy_hdr) != 4) return 29;
+  if (zt_quant_row_bytes_v1(ZT_QUANT_Q5_K, 256) != 176) return 30;
+
+  float ga[2] = {0.0f, 1.0f};
+  if (zt_gelu_approx_inplace_v1(ga, 2) != ZT_OK || fabsf(ga[1] - 0.8412f) > 2e-3f) return 31;
+
+  float fade[6] = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
+  if (zt_fade_in_out_inplace_v1(fade, 6, 2, 2) != ZT_OK || fabsf(fade[0]) > 1e-4f || fabsf(fade[3] - 1.0f) > 1e-4f) return 32;
+
+  float spec[33];
+  memset(spec, 0, sizeof spec);
+  spec[4] = 1.0f;
+  float cent = 0.0f;
+  if (zt_spectral_centroid_v1(spec, 33, 16000, 64, &cent) != ZT_OK || fabsf(cent - 1000.0f) > 1e-2f) return 33;
+
+  const float unif[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  float ent = 0.0f;
+  if (zt_softmax_entropy_v1(unif, 4, &ent) != ZT_OK || fabsf(ent - logf(4.0f)) > 1e-4f) return 34;
+
+  const float bl[2] = {0.0f, 0.0f};
+  const float bt[2] = {1.0f, 0.0f};
+  float bg[2] = {0};
+  float bloss = 0.0f;
+  if (zt_bce_with_logits_loss_v1(bl, bt, bg, 2, &bloss) != ZT_OK || fabsf(bloss - logf(2.0f)) > 1e-4f) return 35;
+  if (zt_conv2d_out_dim_v1(28, 3, 2, 1, 1) != 14) return 36;
+
   return 0;
 }
