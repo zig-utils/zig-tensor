@@ -139,14 +139,17 @@ pub fn build(b: *std.Build) void {
     const test_filters = b.option([]const []const u8, "test-filter", "Run only tests matching this filter") orelse &.{};
 
     const granular_files = [_]struct { step: []const u8, path: []const u8 }{
+        .{ .step = "test-cpu", .path = "src/cpu.zig" },
         .{ .step = "test-tensor", .path = "src/Tensor.zig" },
         .{ .step = "test-quant", .path = "src/quant.zig" },
         .{ .step = "test-gemm", .path = "src/gemm.zig" },
         .{ .step = "test-ops", .path = "src/ops.zig" },
         .{ .step = "test-spectral", .path = "src/spectral.zig" },
+        .{ .step = "test-sampling", .path = "src/sampling.zig" },
         .{ .step = "test-autograd", .path = "src/autograd.zig" },
         .{ .step = "test-tts-ops", .path = "src/tts_ops.zig" },
         .{ .step = "test-conv", .path = "src/conv.zig" },
+        .{ .step = "test-conv2d", .path = "src/conv2d.zig" },
         .{ .step = "test-rnn", .path = "src/rnn.zig" },
         .{ .step = "test-kv", .path = "src/kv_cache.zig" },
     };
