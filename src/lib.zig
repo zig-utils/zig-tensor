@@ -27,6 +27,7 @@ pub const ops = @import("ops.zig");
 pub const tts_ops = @import("tts_ops.zig");
 pub const conv = @import("conv.zig");
 pub const conv2d = @import("conv2d.zig");
+pub const vision = @import("vision.zig");
 pub const rnn = @import("rnn.zig");
 pub const spectral = @import("spectral.zig");
 pub const sampling = @import("sampling.zig");
