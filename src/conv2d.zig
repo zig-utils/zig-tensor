@@ -632,6 +632,185 @@ pub fn pad2d(
     }
 }
 
+/// Zero-allocation direct depthwise 2D convolution (`groups == channels`, weight `[channels, kh * kw]`).
+/// Uses SIMD FMA across output width when `stride_w == 1 and dil_w == 1` (MobileNet / ConvNeXt / PP-OCR).
+pub fn depthwiseConv2d(
+    input: []const f32,
+    channels: usize,
+    h_in: usize,
+    w_in: usize,
+    weight: []const f32,
+    bias: ?[]const f32,
+    kh: usize,
+    kw: usize,
+    stride_h: usize,
+    stride_w: usize,
+    pad_h: usize,
+    pad_w: usize,
+    dil_h: usize,
+    dil_w: usize,
+    out: []f32,
+) !void {
+    if (stride_h == 0 or stride_w == 0 or dil_h == 0 or dil_w == 0 or kh == 0 or kw == 0) return error.InvalidArgument;
+    const h_out = conv2dOutDim(h_in, kh, stride_h, pad_h, dil_h);
+    const w_out = conv2dOutDim(w_in, kw, stride_w, pad_w, dil_w);
+    if (channels == 0 or h_out == 0 or w_out == 0) return;
+    const k_area = kh * kw;
+    std.debug.assert(input.len >= channels * h_in * w_in and weight.len >= channels * k_area and out.len >= channels * h_out * w_out);
+
+    const h_in_i: isize = @intCast(h_in);
+    const w_in_i: isize = @intCast(w_in);
+    const pad_h_i: isize = @intCast(pad_h);
+    const pad_w_i: isize = @intCast(pad_w);
+    const stride_h_i: isize = @intCast(stride_h);
+    const stride_w_i: isize = @intCast(stride_w);
+    const dil_h_i: isize = @intCast(dil_h);
+    const dil_w_i: isize = @intCast(dil_w);
+
+    for (0..channels) |c| {
+        const src_c = input[c * h_in * w_in .. (c + 1) * h_in * w_in];
+        const dst_c = out[c * h_out * w_out .. (c + 1) * h_out * w_out];
+        const w_c = weight[c * k_area .. (c + 1) * k_area];
+        const b_val: f32 = if (bias) |b| b[c] else 0.0;
+        @memset(dst_c, b_val);
+
+        for (0..h_out) |oy| {
+            const dst_row = dst_c[oy * w_out .. (oy + 1) * w_out];
+            const iy_base = @as(isize, @intCast(oy)) * stride_h_i - pad_h_i;
+            for (0..kh) |ky| {
+                const iy = iy_base + @as(isize, @intCast(ky)) * dil_h_i;
+                if (iy < 0 or iy >= h_in_i) continue;
+                const src_row = src_c[@as(usize, @intCast(iy)) * w_in ..][0..w_in];
+                for (0..kw) |kx| {
+                    const wv_scalar = w_c[ky * kw + kx];
+                    if (wv_scalar == 0.0) continue;
+                    const ix_off = @as(isize, @intCast(kx)) * dil_w_i - pad_w_i;
+                    if (stride_w == 1) {
+                        const ox_start_i = @max(@as(isize, 0), -ix_off);
+                        const ox_end_i = @min(@as(isize, @intCast(w_out)), w_in_i - ix_off);
+                        if (ox_start_i >= ox_end_i) continue;
+                        const ox_start: usize = @intCast(ox_start_i);
+                        const ox_end: usize = @intCast(ox_end_i);
+                        const ix_start: usize = @intCast(ox_start_i + ix_off);
+                        const wv: Vec = @splat(wv_scalar);
+                        var ox = ox_start;
+                        var ix = ix_start;
+                        while (ox + VecLen <= ox_end) : ({
+                            ox += VecLen;
+                            ix += VecLen;
+                        }) {
+                            const dv: Vec = dst_row[ox..][0..VecLen].*;
+                            const sv: Vec = src_row[ix..][0..VecLen].*;
+                            dst_row[ox..][0..VecLen].* = @mulAdd(Vec, wv, sv, dv);
+                        }
+                        while (ox < ox_end) : ({
+                            ox += 1;
+                            ix += 1;
+                        }) dst_row[ox] += wv_scalar * src_row[ix];
+                    } else {
+                        for (0..w_out) |ox| {
+                            const ix = @as(isize, @intCast(ox)) * stride_w_i + ix_off;
+                            if (ix >= 0 and ix < w_in_i) dst_row[ox] += wv_scalar * src_row[@intCast(ix)];
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// 2D Nearest-neighbor upsampling `[C, H_in, W_in] -> [C, H_out, W_out]`.
+pub fn upsampleNearest2d(
+    input: []const f32,
+    channels: usize,
+    h_in: usize,
+    w_in: usize,
+    h_out: usize,
+    w_out: usize,
+    out: []f32,
+) !void {
+    if (h_in == 0 or w_in == 0 or h_out == 0 or w_out == 0) return error.InvalidArgument;
+    std.debug.assert(input.len >= channels * h_in * w_in and out.len >= channels * h_out * w_out);
+    for (0..channels) |c| {
+        const src_c = input[c * h_in * w_in .. (c + 1) * h_in * w_in];
+        const dst_c = out[c * h_out * w_out .. (c + 1) * h_out * w_out];
+        for (0..h_out) |oy| {
+            const iy = (oy * h_in) / h_out;
+            const src_row = src_c[iy * w_in .. (iy + 1) * w_in];
+            const dst_row = dst_c[oy * w_out .. (oy + 1) * w_out];
+            for (0..w_out) |ox| {
+                dst_row[ox] = src_row[(ox * w_in) / w_out];
+            }
+        }
+    }
+}
+
+/// Sub-pixel convolution (`torch.nn.functional.pixel_shuffle`):
+/// `[c_out * r^2, h_in, w_in] -> [c_out, h_in * r, w_in * r]`.
+pub fn pixelShuffle2d(
+    input: []const f32,
+    c_out: usize,
+    h_in: usize,
+    w_in: usize,
+    upscale_factor: usize,
+    out: []f32,
+) !void {
+    if (upscale_factor == 0 or c_out == 0 or h_in == 0 or w_in == 0) return error.InvalidArgument;
+    const r = upscale_factor;
+    const r2 = try std.math.mul(usize, r, r);
+    const h_out = try std.math.mul(usize, h_in, r);
+    const w_out = try std.math.mul(usize, w_in, r);
+    std.debug.assert(input.len >= c_out * r2 * h_in * w_in and out.len >= c_out * h_out * w_out);
+
+    for (0..c_out) |oc| {
+        const dst_c = out[oc * h_out * w_out .. (oc + 1) * h_out * w_out];
+        for (0..r) |ry| {
+            for (0..r) |rx| {
+                const ic = oc * r2 + ry * r + rx;
+                const src_c = input[ic * h_in * w_in .. (ic + 1) * h_in * w_in];
+                for (0..h_in) |iy| {
+                    const oy = iy * r + ry;
+                    for (0..w_in) |ix| {
+                        dst_c[oy * w_out + ix * r + rx] = src_c[iy * w_in + ix];
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Adaptive 2D average pooling `[C, H_in, W_in] -> [C, H_out, W_out]` (matches PyTorch exact bin bounds).
+pub fn adaptiveAvgPool2d(
+    input: []const f32,
+    channels: usize,
+    h_in: usize,
+    w_in: usize,
+    h_out: usize,
+    w_out: usize,
+    out: []f32,
+) !void {
+    if (h_in == 0 or w_in == 0 or h_out == 0 or w_out == 0) return error.InvalidArgument;
+    std.debug.assert(input.len >= channels * h_in * w_in and out.len >= channels * h_out * w_out);
+    for (0..channels) |c| {
+        const src_c = input[c * h_in * w_in .. (c + 1) * h_in * w_in];
+        const dst_c = out[c * h_out * w_out .. (c + 1) * h_out * w_out];
+        for (0..h_out) |oy| {
+            const y0 = (oy * h_in) / h_out;
+            const y1 = ((oy + 1) * h_in + h_out - 1) / h_out;
+            for (0..w_out) |ox| {
+                const x0 = (ox * w_in) / w_out;
+                const x1 = ((ox + 1) * w_in + w_out - 1) / w_out;
+                var sum: f64 = 0.0;
+                for (y0..y1) |iy| {
+                    for (x0..x1) |ix| sum += src_c[iy * w_in + ix];
+                }
+                const count: f64 = @floatFromInt((y1 - y0) * (x1 - x0));
+                dst_c[oy * w_out + ox] = @floatCast(sum / count);
+            }
+        }
+    }
+}
+
 test "conv2d dense, padded, strided, and depthwise grouped match analytical reference" {
     const a = std.testing.allocator;
     // 1x3x3 input with 1x2x2 kernel, stride 1, pad 0 -> 1x2x2
@@ -721,4 +900,44 @@ test "convTranspose2d, layerNorm2dInplace, and pad2d" {
     try std.testing.expectEqualSlices(f32, &.{ 4, 3, 4, 3 }, p_out[0..4]);
     // row 1 is row 0 ([1,2]) -> [2, 1, 2, 1]
     try std.testing.expectEqualSlices(f32, &.{ 2, 1, 2, 1 }, p_out[4..8]);
+}
+
+test "depthwiseConv2d, upsampleNearest2d, pixelShuffle2d, and adaptiveAvgPool2d" {
+    const a = std.testing.allocator;
+
+    // depthwiseConv2d matches grouped conv2d on 2x5x5 with 3x3 kernel, pad=1
+    var in: [2 * 5 * 5]f32 = undefined;
+    for (&in, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i % 11)) - 5.0;
+    var w_vals: [2 * 9]f32 = undefined;
+    for (&w_vals, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast(i % 5)) - 2)) * 0.25;
+    const bias = [_]f32{ 0.5, -0.5 };
+    var wm = try WeightMatrix.fromF32(a, 2, 9, &w_vals);
+    defer wm.deinit(a);
+    var ref: [2 * 5 * 5]f32 = undefined;
+    var dw: [2 * 5 * 5]f32 = undefined;
+    try conv2d(a, &in, 2, 5, 5, &wm, &bias, 3, 3, .{ .pad_h = 1, .pad_w = 1, .groups = 2 }, &ref, 1);
+    try depthwiseConv2d(&in, 2, 5, 5, &w_vals, &bias, 3, 3, 1, 1, 1, 1, 1, 1, &dw);
+    for (ref, dw) |r, d| try std.testing.expectApproxEqAbs(r, d, 1e-5);
+
+    // upsampleNearest2d: 1x2x2 -> 1x4x4
+    const small = [_]f32{ 1, 2, 3, 4 };
+    var up: [16]f32 = undefined;
+    try upsampleNearest2d(&small, 1, 2, 2, 4, 4, &up);
+    try std.testing.expectEqualSlices(f32, &.{ 1, 1, 2, 2 }, up[0..4]);
+    try std.testing.expectEqualSlices(f32, &.{ 3, 3, 4, 4 }, up[12..16]);
+
+    // pixelShuffle2d: [4, 1, 1] r=2 -> [1, 2, 2]
+    const ps_in = [_]f32{ 10, 20, 30, 40 };
+    var ps_out: [4]f32 = undefined;
+    try pixelShuffle2d(&ps_in, 1, 1, 1, 2, &ps_out);
+    try std.testing.expectEqualSlices(f32, &.{ 10, 20, 30, 40 }, &ps_out);
+
+    // adaptiveAvgPool2d: 1x4x4 -> 1x2x2 and 1x1x1
+    const g4 = [_]f32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
+    var ap2: [4]f32 = undefined;
+    try adaptiveAvgPool2d(&g4, 1, 4, 4, 2, 2, &ap2);
+    try std.testing.expectEqualSlices(f32, &.{ 3.5, 5.5, 11.5, 13.5 }, &ap2);
+    var ap1: [1]f32 = undefined;
+    try adaptiveAvgPool2d(&g4, 1, 4, 4, 1, 1, &ap1);
+    try std.testing.expectApproxEqAbs(@as(f32, 8.5), ap1[0], 1e-5);
 }
