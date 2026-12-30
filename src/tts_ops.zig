@@ -479,6 +479,101 @@ pub fn relativeAttentionForward(
     }
 }
 
+/// Monotonic Alignment Search (Glow-TTS / VITS / Matcha-TTS Viterbi DP).
+/// Given log-likelihood matrix `log_probs[t_text, t_mel]`, finds the maximum-likelihood
+/// monotonic alignment path and writes integer frame durations into `durations_out[0..t_text]`
+/// such that every phoneme has duration >= 1 and `sum(durations_out) == t_mel`.
+pub fn monotonicAlignmentSearch(
+    allocator: std.mem.Allocator,
+    log_probs: []const f32,
+    t_text: usize,
+    t_mel: usize,
+    durations_out: []u32,
+) !void {
+    if (t_text == 0 or t_mel < t_text or durations_out.len < t_text) return error.InvalidArgument;
+    const total = std.math.mul(usize, t_text, t_mel) catch return error.Overflow;
+    if (log_probs.len < total) return error.InvalidArgument;
+
+    const q = try allocator.alloc(f32, total);
+    defer allocator.free(q);
+    const ninf = -math.inf(f32);
+    @memset(q, ninf);
+
+    for (0..t_mel) |j| {
+        const i_max = @min(t_text, j + 1);
+        for (0..i_max) |i| {
+            const val = log_probs[i * t_mel + j];
+            if (j == 0) {
+                q[i * t_mel + j] = if (i == 0) val else ninf;
+            } else {
+                const stay = q[i * t_mel + (j - 1)];
+                const step = if (i > 0) q[(i - 1) * t_mel + (j - 1)] else ninf;
+                q[i * t_mel + j] = @max(stay, step) + val;
+            }
+        }
+    }
+
+    @memset(durations_out[0..t_text], 0);
+    var idx: usize = t_text - 1;
+    var j: usize = t_mel;
+    while (j > 0) {
+        j -= 1;
+        durations_out[idx] += 1;
+        if (idx > 0 and j > 0) {
+            if (idx == j or q[(idx - 1) * t_mel + (j - 1)] >= q[idx * t_mel + (j - 1)]) {
+                idx -= 1;
+            }
+        }
+    }
+}
+
+/// Compute Press et al. ALiBi attention head slopes for `n_heads` (both power-of-2 and
+/// non-power-of-2 head counts, matching HuggingFace Transformers exactly).
+pub fn alibiSlopes(n_heads: usize, out: []f32) void {
+    const n = @min(n_heads, out.len);
+    if (n == 0) return;
+    // Largest power of 2 <= n_heads
+    var pow2: usize = 1;
+    while (pow2 * 2 <= n_heads) : (pow2 *= 2) {}
+    const ratio1 = math.pow(f64, 2.0, -8.0 / @as(f64, @floatFromInt(pow2)));
+    var p = ratio1;
+    const first_n = @min(pow2, n);
+    for (0..first_n) |i| {
+        out[i] = @floatCast(p);
+        p *= ratio1;
+    }
+    if (first_n < n) {
+        const ratio2 = math.pow(f64, 2.0, -8.0 / @as(f64, @floatFromInt(pow2 * 2)));
+        var p2 = ratio2;
+        for (first_n..n) |i| {
+            out[i] = @floatCast(p2);
+            p2 *= ratio2 * ratio2;
+        }
+    }
+}
+
+/// Interleaved Vaswani/FastSpeech2/Conformer sinusoidal positional encoding `[seq_len, d_model]`:
+/// `PE[t, 2k] = sin((pos_offset + t) / 10000^(2k / d_model))`, `PE[t, 2k+1] = cos(...)`.
+pub fn sinusoidalPositionalEncoding(out: []f32, seq_len: usize, d_model: usize, pos_offset: usize) void {
+    if (seq_len == 0 or d_model == 0) return;
+    std.debug.assert(out.len >= seq_len * d_model);
+    const inv_d = 1.0 / @as(f64, @floatFromInt(d_model));
+    const pairs = d_model / 2;
+    for (0..seq_len) |t| {
+        const pos: f64 = @floatFromInt(pos_offset + t);
+        const row = out[t * d_model .. (t + 1) * d_model];
+        for (0..pairs) |k| {
+            const freq = pos / math.pow(f64, 10000.0, @as(f64, @floatFromInt(2 * k)) * inv_d);
+            row[2 * k] = @floatCast(@sin(freq));
+            row[2 * k + 1] = @floatCast(@cos(freq));
+        }
+        if ((d_model & 1) != 0) {
+            const freq = pos / math.pow(f64, 10000.0, @as(f64, @floatFromInt(d_model - 1)) * inv_d);
+            row[d_model - 1] = @floatCast(@sin(freq));
+        }
+    }
+}
+
 test "adaIN1d normalizes and applies style modulation" {
     var x = [_]f32{ 1.0, 2.0, 3.0, 4.0, 10.0, 10.0, 10.0, 10.0 }; // [2, 4]
     const gamma = [_]f32{ 1.0, 0.5 };
@@ -593,4 +688,39 @@ test "relativeAttentionForward supports both shared and per-head relative embedd
     try relativeAttentionForward(a, &q, &k, &v, &rel_k_shared, null, seq_len, d_model, n_heads, window, &out_shared);
     try relativeAttentionForward(a, &q, &k, &v, &rel_k_per_head, null, seq_len, d_model, n_heads, window, &out_per_head);
     for (out_shared, out_per_head) |s, p| try std.testing.expectApproxEqAbs(s, p, 1e-5);
+}
+
+test "monotonicAlignmentSearch, alibiSlopes, and sinusoidalPositionalEncoding" {
+    const a = std.testing.allocator;
+
+    // 3 phonemes aligned to 6 mel frames: phoneme 0 favors [0,1], phoneme 1 favors [2,3,4], phoneme 2 favors [5]
+    const lp = [_]f32{
+        0.0,  0.0,  -5.0, -5.0, -5.0, -5.0,
+        -5.0, -5.0, 0.0,  0.0,  0.0,  -5.0,
+        -5.0, -5.0, -5.0, -5.0, -5.0, 0.0,
+    };
+    var durs: [3]u32 = undefined;
+    try monotonicAlignmentSearch(a, &lp, 3, 6, &durs);
+    try std.testing.expectEqualSlices(u32, &.{ 2, 3, 1 }, &durs);
+    try std.testing.expectError(error.InvalidArgument, monotonicAlignmentSearch(a, &lp, 5, 3, &durs));
+
+    // ALiBi slopes: power-of-2 (n=8 -> 1/2, 1/4, ..., 1/256) and non-power-of-2 (n=12)
+    var s8: [8]f32 = undefined;
+    alibiSlopes(8, &s8);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), s8[0], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0 / 256.0), s8[7], 1e-6);
+
+    var s12: [12]f32 = undefined;
+    alibiSlopes(12, &s12);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), s12[0], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, @floatCast(math.pow(f64, 2.0, -0.5))), s12[8], 1e-5);
+    try std.testing.expect(s12[8] > s12[9] and s12[9] > s12[10] and s12[10] > s12[11]);
+
+    // Interleaved sinusoidal PE: pos=0 -> [0, 1, 0, 1, ...]
+    var pe: [2 * 6]f32 = undefined;
+    sinusoidalPositionalEncoding(&pe, 2, 6, 0);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), pe[0], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), pe[1], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, @sin(@as(f32, 1.0))), pe[6], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, @cos(@as(f32, 1.0))), pe[7], 1e-5);
 }
