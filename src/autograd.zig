@@ -667,3 +667,147 @@ test "RmsProp, focalLossAndGrad finite difference, gradNorm, and linearWarmupDec
     try std.testing.expectApproxEqAbs(@as(f32, 2.0), p[1], 1e-2);
     opt.reset();
 }
+
+/// Polynomial learning-rate decay schedule: `min_lr + (max_lr - min_lr) * (1 - step / total)^power`.
+pub fn polyLrSchedule(step_idx: usize, total_steps: usize, power: f32, max_lr: f32, min_lr: f32) f32 {
+    if (total_steps == 0 or step_idx == 0) return max_lr;
+    if (step_idx >= total_steps) return min_lr;
+    const rem = 1.0 - (@as(f64, @floatFromInt(step_idx)) / @as(f64, @floatFromInt(total_steps)));
+    return @floatCast(@as(f64, min_lr) + (@as(f64, max_lr) - @as(f64, min_lr)) * math.pow(f64, rem, @as(f64, power)));
+}
+
+/// Numerically-stable label-smoothed cross-entropy loss and gradient w.r.t. `logits`.
+/// `smoothing` in `[0, 1]` distributes `smoothing / V` probability mass uniformly across classes.
+pub fn labelSmoothedCrossEntropyLossAndGrad(
+    logits: []const f32,
+    target_idx: usize,
+    smoothing: f32,
+    grad_out: []f32,
+) !f32 {
+    if (logits.len == 0 or target_idx >= logits.len or grad_out.len != logits.len) return error.InvalidArgument;
+    const eps: f64 = math.clamp(@as(f64, smoothing), 0.0, 1.0);
+    var max_v: f32 = -math.inf(f32);
+    for (logits) |v| {
+        if (v > max_v) max_v = v;
+    }
+    var sum_exp: f64 = 0.0;
+    for (logits, 0..) |v, i| {
+        const e = @exp(@as(f64, v - max_v));
+        grad_out[i] = @floatCast(e);
+        sum_exp += e;
+    }
+    const log_z = @log(sum_exp);
+    const inv_sum: f32 = @floatCast(1.0 / sum_exp);
+    const unif_q: f32 = @floatCast(eps / @as(f64, @floatFromInt(logits.len)));
+    const main_q: f32 = @floatCast(1.0 - eps);
+
+    var mean_log_p: f64 = 0.0;
+    for (logits, grad_out) |v, *g| {
+        g.* = g.* * inv_sum - unif_q;
+        mean_log_p += (@as(f64, v - max_v) - log_z);
+    }
+    grad_out[target_idx] -= main_q;
+    mean_log_p /= @as(f64, @floatFromInt(logits.len));
+    const nll_target = @as(f64, max_v - logits[target_idx]) + log_z;
+    return @floatCast((1.0 - eps) * nll_target - eps * mean_log_p);
+}
+
+/// Cosine embedding loss and exact gradients w.r.t. `a` and `b` (speaker verification / voice cloning).
+/// - `target_sign >= 0` (`+1`): `loss = 1 - cos(a, b)`
+/// - `target_sign < 0` (`-1`): `loss = max(0, cos(a, b) - margin)`
+pub fn cosineEmbeddingLossAndGrad(
+    a: []const f32,
+    b: []const f32,
+    target_sign: f32,
+    margin: f32,
+    grad_a: []f32,
+    grad_b: []f32,
+) f32 {
+    std.debug.assert(a.len == b.len and grad_a.len == a.len and grad_b.len == b.len);
+    if (a.len == 0) return 0.0;
+    var dot: f64 = 0.0;
+    var na_sq: f64 = 0.0;
+    var nb_sq: f64 = 0.0;
+    for (a, b) |av, bv| {
+        const ad: f64 = av;
+        const bd: f64 = bv;
+        dot += ad * bd;
+        na_sq += ad * ad;
+        nb_sq += bd * bd;
+    }
+    const na = @sqrt(na_sq);
+    const nb = @sqrt(nb_sq);
+    const denom = na * nb;
+    if (denom <= 1e-12) {
+        @memset(grad_a, 0.0);
+        @memset(grad_b, 0.0);
+        return if (target_sign >= 0.0) 1.0 else 0.0;
+    }
+    const cos_v = dot / denom;
+    var dloss_dcos: f64 = 0.0;
+    var loss: f64 = 0.0;
+    if (target_sign >= 0.0) {
+        loss = 1.0 - cos_v;
+        dloss_dcos = -1.0;
+    } else if (cos_v > @as(f64, margin)) {
+        loss = cos_v - @as(f64, margin);
+        dloss_dcos = 1.0;
+    } else {
+        @memset(grad_a, 0.0);
+        @memset(grad_b, 0.0);
+        return 0.0;
+    }
+    const inv_denom = 1.0 / denom;
+    const inv_na_sq = 1.0 / na_sq;
+    const inv_nb_sq = 1.0 / nb_sq;
+    for (0..a.len) |i| {
+        const ad: f64 = a[i];
+        const bd: f64 = b[i];
+        grad_a[i] = @floatCast(dloss_dcos * (bd * inv_denom - cos_v * ad * inv_na_sq));
+        grad_b[i] = @floatCast(dloss_dcos * (ad * inv_denom - cos_v * bd * inv_nb_sq));
+    }
+    return @floatCast(loss);
+}
+
+test "labelSmoothedCrossEntropy, cosineEmbeddingLoss finite differences, and polyLrSchedule" {
+    // Label-smoothed CE finite difference
+    const logits = [_]f32{ 1.5, -0.4, 2.1, 0.3 };
+    var grad: [4]f32 = undefined;
+    const ls_ce = try labelSmoothedCrossEntropyLossAndGrad(&logits, 2, 0.1, &grad);
+    try std.testing.expect(ls_ce > 0.0 and math.isFinite(ls_ce));
+    const eps: f32 = 1e-3;
+    for (0..4) |k| {
+        var lp = logits;
+        var lm = logits;
+        lp[k] += eps;
+        lm[k] -= eps;
+        var tmp: [4]f32 = undefined;
+        const fp = try labelSmoothedCrossEntropyLossAndGrad(&lp, 2, 0.1, &tmp);
+        const fm = try labelSmoothedCrossEntropyLossAndGrad(&lm, 2, 0.1, &tmp);
+        try std.testing.expectApproxEqAbs((fp - fm) / (2.0 * eps), grad[k], 5e-3);
+    }
+
+    // Cosine embedding loss finite difference (both positive and negative target pairs)
+    const va = [_]f32{ 1.0, 2.0, -1.5, 0.5 };
+    const vb = [_]f32{ 0.5, 1.5, 0.5, -1.0 };
+    var ga: [4]f32 = undefined;
+    var gb: [4]f32 = undefined;
+    _ = cosineEmbeddingLossAndGrad(&va, &vb, 1.0, 0.0, &ga, &gb);
+    for (0..4) |k| {
+        var ap = va;
+        var am = va;
+        ap[k] += eps;
+        am[k] -= eps;
+        var ta: [4]f32 = undefined;
+        var tb: [4]f32 = undefined;
+        const fp = cosineEmbeddingLossAndGrad(&ap, &vb, 1.0, 0.0, &ta, &tb);
+        const fm = cosineEmbeddingLossAndGrad(&am, &vb, 1.0, 0.0, &ta, &tb);
+        try std.testing.expectApproxEqAbs((fp - fm) / (2.0 * eps), ga[k], 5e-3);
+    }
+    try std.testing.expectEqual(@as(f32, 0.0), cosineEmbeddingLossAndGrad(&va, &vb, -1.0, 0.9, &ga, &gb));
+
+    // Polynomial LR schedule
+    try std.testing.expectApproxEqAbs(@as(f32, 0.1), polyLrSchedule(0, 10, 2.0, 0.1, 0.0), 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.025), polyLrSchedule(5, 10, 2.0, 0.1, 0.0), 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), polyLrSchedule(10, 10, 2.0, 0.1, 0.0), 1e-6);
+}
