@@ -189,6 +189,25 @@ zt_status_t zt_label_smoothed_ce_v1(
     float *grad_out,
     float *out_loss);
 
+zt_status_t zt_l2_normalize_rows_inplace_v1(float *x, size_t rows, size_t d, float eps);
+zt_status_t zt_ema_update_inplace_v1(float *ema, const float *model, size_t n, float decay);
+float zt_box_iou_v1(float ax1, float ay1, float ax2, float ay2, float bx1, float by1, float bx2, float by2);
+zt_status_t zt_rgb_u8_to_chw_f32_v1(
+    const uint8_t *rgb,
+    size_t height,
+    size_t width,
+    const float *mean,
+    const float *std_dev,
+    float *out);
+zt_status_t zt_ctc_greedy_decode_v1(
+    const float *log_probs,
+    size_t time_steps,
+    size_t vocab_size,
+    uint32_t blank_id,
+    uint32_t *out_tokens,
+    size_t out_cap,
+    size_t *out_len);
+
 #ifdef __cplusplus
 }
 #endif

@@ -530,6 +530,93 @@ export fn zt_label_smoothed_ce_v1(
     return .ok;
 }
 
+export fn zt_l2_normalize_rows_inplace_v1(x: ?[*]f32, rows: usize, d: usize, eps: f32) Status {
+    if (rows == 0 or d == 0) return .ok;
+    const xp = x orelse return .invalid_argument;
+    const total = std.math.mul(usize, rows, d) catch return .invalid_argument;
+    tensor.ops.l2NormalizeRowsInplace(xp[0..total], rows, d, eps);
+    return .ok;
+}
+
+export fn zt_ema_update_inplace_v1(ema: ?[*]f32, model: ?[*]const f32, n: usize, decay: f32) Status {
+    if (n == 0) return .ok;
+    const ep = ema orelse return .invalid_argument;
+    const mp = model orelse return .invalid_argument;
+    tensor.autograd.emaUpdateInplace(ep[0..n], mp[0..n], decay);
+    return .ok;
+}
+
+export fn zt_box_iou_v1(ax1: f32, ay1: f32, ax2: f32, ay2: f32, bx1: f32, by1: f32, bx2: f32, by2: f32) f32 {
+    return tensor.vision.boxIou(
+        .{ .x1 = ax1, .y1 = ay1, .x2 = ax2, .y2 = ay2 },
+        .{ .x1 = bx1, .y1 = by1, .x2 = bx2, .y2 = by2 },
+    );
+}
+
+export fn zt_rgb_u8_to_chw_f32_v1(
+    rgb: ?[*]const u8,
+    height: usize,
+    width: usize,
+    mean: ?[*]const f32,
+    std_dev: ?[*]const f32,
+    out: ?[*]f32,
+) Status {
+    if (height == 0 or width == 0) return .ok;
+    const rp = rgb orelse return .invalid_argument;
+    const mp = mean orelse return .invalid_argument;
+    const sp = std_dev orelse return .invalid_argument;
+    const op = out orelse return .invalid_argument;
+    const hw = std.math.mul(usize, height, width) catch return .invalid_argument;
+    const total = std.math.mul(usize, hw, 3) catch return .invalid_argument;
+    tensor.vision.rgbU8ToChwF32(rp[0..total], height, width, mp[0..3].*, sp[0..3].*, op[0..total]);
+    return .ok;
+}
+
+export fn zt_ctc_greedy_decode_v1(
+    log_probs: ?[*]const f32,
+    time_steps: usize,
+    vocab_size: usize,
+    blank_id: u32,
+    out_tokens: ?[*]u32,
+    out_cap: usize,
+    out_len: ?*usize,
+) Status {
+    const olen = out_len orelse return .invalid_argument;
+    if (vocab_size == 0) return .invalid_argument;
+    if (time_steps == 0) {
+        olen.* = 0;
+        return .ok;
+    }
+    const lp = log_probs orelse return .invalid_argument;
+    const total = std.math.mul(usize, time_steps, vocab_size) catch return .invalid_argument;
+    const slice = lp[0..total];
+
+    var prev: ?u32 = null;
+    var written: usize = 0;
+    for (0..time_steps) |t| {
+        const row = slice[t * vocab_size .. (t + 1) * vocab_size];
+        var best_id: usize = 0;
+        var best_val: f32 = -std.math.inf(f32);
+        for (row, 0..) |v, i| {
+            if (v > best_val) {
+                best_val = v;
+                best_id = i;
+            }
+        }
+        const tok: u32 = @intCast(best_id);
+        if (tok != blank_id and (prev == null or prev.? != tok)) {
+            if (written < out_cap) {
+                const otp = out_tokens orelse return .invalid_argument;
+                otp[written] = tok;
+            }
+            written += 1;
+        }
+        prev = tok;
+    }
+    olen.* = written;
+    return .ok;
+}
+
 test "C ABI capabilities, format detection, SGEMM, norms, quant, and DSP" {
     try std.testing.expect(zt_version_v1() >= 100);
     var caps = Capabilities{ .size = @sizeOf(Capabilities), .use_accelerate = 0, .use_metal = 0, .cpu_variant = 0, ._pad0 = 0, .max_workers = 0 };
@@ -703,4 +790,27 @@ test "C ABI capabilities, format detection, SGEMM, norms, quant, and DSP" {
     var celoss: f32 = 0.0;
     try std.testing.expectEqual(Status.ok, zt_label_smoothed_ce_v1(&cel, 4, 1, 0.1, &ceg, &celoss));
     try std.testing.expectApproxEqAbs(@log(@as(f32, 4.0)), celoss, 1e-5);
+
+    // Wave 6 exports: L2 norm, EMA, boxIou, rgbU8ToChwF32, CTC greedy decode
+    var l2v = [_]f32{ 3.0, 4.0 };
+    try std.testing.expectEqual(Status.ok, zt_l2_normalize_rows_inplace_v1(&l2v, 1, 2, 1e-12));
+    try std.testing.expectApproxEqAbs(@as(f32, 0.6), l2v[0], 1e-5);
+
+    var ema = [_]f32{ 1.0, 2.0 };
+    try std.testing.expectEqual(Status.ok, zt_ema_update_inplace_v1(&ema, &.{ 5.0, 6.0 }, 2, 0.75));
+    try std.testing.expectApproxEqAbs(@as(f32, 2.0), ema[0], 1e-5);
+
+    try std.testing.expectApproxEqAbs(@as(f32, 81.0 / 119.0), zt_box_iou_v1(0, 0, 10, 10, 1, 1, 11, 11), 1e-4);
+
+    const rgb = [_]u8{ 255, 0, 0 };
+    var chw: [3]f32 = undefined;
+    try std.testing.expectEqual(Status.ok, zt_rgb_u8_to_chw_f32_v1(&rgb, 1, 1, &.{ 0.5, 0.5, 0.5 }, &.{ 0.5, 0.5, 0.5 }, &chw));
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), chw[0], 1e-4);
+
+    const ctc_lp = [_]f32{ -5, -0.1, -5, -5, -0.1, -5, -0.1, -5, -5, -5, -0.1, -5 };
+    var ctc_out: [4]u32 = undefined;
+    var ctc_len: usize = 0;
+    try std.testing.expectEqual(Status.ok, zt_ctc_greedy_decode_v1(&ctc_lp, 4, 3, 0, &ctc_out, 4, &ctc_len));
+    try std.testing.expectEqual(@as(usize, 2), ctc_len);
+    try std.testing.expectEqualSlices(u32, &.{ 1, 1 }, ctc_out[0..2]);
 }

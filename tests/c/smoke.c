@@ -136,5 +136,24 @@ int main(void) {
   float celoss = 0.0f;
   if (zt_label_smoothed_ce_v1(unif, 4, 1, 0.1f, ceg, &celoss) != ZT_OK || fabsf(celoss - logf(4.0f)) > 1e-4f) return 48;
 
+  float l2v[2] = {3.0f, 4.0f};
+  if (zt_l2_normalize_rows_inplace_v1(l2v, 1, 2, 1e-12f) != ZT_OK || fabsf(l2v[0] - 0.6f) > 1e-4f) return 49;
+
+  float ema[2] = {1.0f, 2.0f};
+  const float mod[2] = {5.0f, 6.0f};
+  if (zt_ema_update_inplace_v1(ema, mod, 2, 0.75f) != ZT_OK || fabsf(ema[0] - 2.0f) > 1e-4f) return 50;
+
+  if (fabsf(zt_box_iou_v1(0, 0, 10, 10, 1, 1, 11, 11) - 81.0f / 119.0f) > 1e-3f) return 51;
+
+  const uint8_t rgb[3] = {255, 0, 0};
+  const float m3[3] = {0.5f, 0.5f, 0.5f};
+  float chw[3] = {0};
+  if (zt_rgb_u8_to_chw_f32_v1(rgb, 1, 1, m3, m3, chw) != ZT_OK || fabsf(chw[0] - 1.0f) > 1e-3f) return 52;
+
+  const float ctc_lp[12] = {-5, -0.1f, -5, -5, -0.1f, -5, -0.1f, -5, -5, -5, -0.1f, -5};
+  uint32_t ctc_toks[4] = {0};
+  size_t ctc_len = 0;
+  if (zt_ctc_greedy_decode_v1(ctc_lp, 4, 3, 0, ctc_toks, 4, &ctc_len) != ZT_OK || ctc_len != 2 || ctc_toks[0] != 1) return 53;
+
   return 0;
 }

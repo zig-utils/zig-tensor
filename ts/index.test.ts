@@ -6,21 +6,25 @@ import {
   argmax,
   batchNorm2dInplace,
   bceWithLogitsLossAndGrad,
+  boxIou,
   capabilities,
   causalMaskInplace,
   conv2dOutDim,
   cosineSimilarity,
+  ctcGreedyDecode,
   dcOffsetRemoveInplace,
   deEmphasisInplace,
   dequantizeRow,
   detectFormat,
   eluInplace,
+  emaUpdateInplace,
   fadeInOutInplace,
   focalLossAndGrad,
   geluApproxInplace,
   geluInplace,
   gradNorm,
   hardSwishInplace,
+  l2NormalizeRowsInplace,
   labelSmoothedCrossEntropy,
   layerNorm,
   leakyReluInplace,
@@ -30,6 +34,7 @@ import {
   preEmphasisInplace,
   quantizeRow,
   QuantType,
+  rgbU8ToChwF32,
   rmsEnergy,
   rmsNorm,
   rmsNormResidualInplace,
@@ -183,5 +188,12 @@ describe('zig-tensor Bun FFI', () => {
     expect(ry[0]!).toBeCloseTo(1.2, 4)
     const lsce = labelSmoothedCrossEntropy(new Float32Array([0, 0, 0, 0]), 1, 0.1)
     expect(lsce.loss).toBeCloseTo(Math.log(4), 5)
+
+    expect(l2NormalizeRowsInplace(new Float32Array([3, 4]), 1, 2)[0]!).toBeCloseTo(0.6, 5)
+    expect(emaUpdateInplace(new Float32Array([1, 2]), new Float32Array([5, 6]), 0.75)[0]!).toBeCloseTo(2, 5)
+    expect(boxIou(0, 0, 10, 10, 1, 1, 11, 11)).toBeCloseTo(81 / 119, 3)
+    const chw = rgbU8ToChwF32(new Uint8Array([255, 0, 0]), 1, 1, new Float32Array([0.5, 0.5, 0.5]), new Float32Array([0.5, 0.5, 0.5]))
+    expect(chw[0]!).toBeCloseTo(1, 3)
+    expect(Array.from(ctcGreedyDecode(new Float32Array([-5, -0.1, -5, -5, -0.1, -5, -0.1, -5, -5, -5, -0.1, -5]), 4, 3, 0))).toEqual([1, 1])
   })
 })

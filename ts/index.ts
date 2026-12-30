@@ -119,6 +119,20 @@ const symbols = {
     args: [FFIType.ptr, FFIType.u64, FFIType.u64, FFIType.f32, FFIType.ptr, FFIType.ptr],
     returns: FFIType.i32,
   },
+  zt_l2_normalize_rows_inplace_v1: { args: [FFIType.ptr, FFIType.u64, FFIType.u64, FFIType.f32], returns: FFIType.i32 },
+  zt_ema_update_inplace_v1: { args: [FFIType.ptr, FFIType.ptr, FFIType.u64, FFIType.f32], returns: FFIType.i32 },
+  zt_box_iou_v1: {
+    args: [FFIType.f32, FFIType.f32, FFIType.f32, FFIType.f32, FFIType.f32, FFIType.f32, FFIType.f32, FFIType.f32],
+    returns: FFIType.f32,
+  },
+  zt_rgb_u8_to_chw_f32_v1: {
+    args: [FFIType.ptr, FFIType.u64, FFIType.u64, FFIType.ptr, FFIType.ptr, FFIType.ptr],
+    returns: FFIType.i32,
+  },
+  zt_ctc_greedy_decode_v1: {
+    args: [FFIType.ptr, FFIType.u64, FFIType.u64, FFIType.u32, FFIType.ptr, FFIType.u64, FFIType.ptr],
+    returns: FFIType.i32,
+  },
 } as const
 
 function load() {
@@ -467,4 +481,47 @@ export function labelSmoothedCrossEntropy(
   const out = new Float32Array(1)
   check(lib.symbols.zt_label_smoothed_ce_v1(ptr(logits), logits.length, targetIdx, smoothing, ptr(gradOut), ptr(out)))
   return { loss: out[0]!, grad: gradOut }
+}
+
+export function l2NormalizeRowsInplace(x: Float32Array, rows: number, d: number, eps = 1e-12): Float32Array {
+  if (x.length < rows * d) throw new TensorError(Status.invalidArgument)
+  if (rows > 0 && d > 0) check(lib.symbols.zt_l2_normalize_rows_inplace_v1(ptr(x), rows, d, eps))
+  return x
+}
+
+export function emaUpdateInplace(ema: Float32Array, model: Float32Array, decay: number): Float32Array {
+  if (ema.length !== model.length) throw new TensorError(Status.invalidArgument)
+  if (ema.length > 0) check(lib.symbols.zt_ema_update_inplace_v1(ptr(ema), ptr(model), ema.length, decay))
+  return ema
+}
+
+export function boxIou(ax1: number, ay1: number, ax2: number, ay2: number, bx1: number, by1: number, bx2: number, by2: number): number {
+  return lib.symbols.zt_box_iou_v1(ax1, ay1, ax2, ay2, bx1, by1, bx2, by2)
+}
+
+export function rgbU8ToChwF32(
+  rgb: Uint8Array,
+  height: number,
+  width: number,
+  mean = new Float32Array([0.485, 0.456, 0.406]),
+  stdDev = new Float32Array([0.229, 0.224, 0.225]),
+  out = new Float32Array(height * width * 3),
+): Float32Array {
+  if (rgb.length < height * width * 3 || mean.length < 3 || stdDev.length < 3 || out.length < height * width * 3) {
+    throw new TensorError(Status.invalidArgument)
+  }
+  if (height > 0 && width > 0) {
+    check(lib.symbols.zt_rgb_u8_to_chw_f32_v1(ptr(rgb), height, width, ptr(mean), ptr(stdDev), ptr(out)))
+  }
+  return out
+}
+
+export function ctcGreedyDecode(logProbs: Float32Array, timeSteps: number, vocabSize: number, blankId = 0): Uint32Array {
+  if (logProbs.length < timeSteps * vocabSize) throw new TensorError(Status.invalidArgument)
+  const buf = new Uint32Array(timeSteps)
+  const outLen = new BigUint64Array(1)
+  if (timeSteps > 0) {
+    check(lib.symbols.zt_ctc_greedy_decode_v1(ptr(logProbs), timeSteps, vocabSize, blankId, ptr(buf), buf.length, ptr(outLen)))
+  }
+  return buf.slice(0, Number(outLen[0]!))
 }
