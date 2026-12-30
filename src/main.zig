@@ -485,6 +485,47 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
+    if (std.mem.eql(u8, cmd, "split-wav") and args.len >= 4) {
+        const in_path = args[2];
+        const out_dir = args[3];
+        var cfg = tensor.spectral.VadConfig{};
+        var ai: usize = 4;
+        while (ai < args.len) : (ai += 1) {
+            if (std.mem.eql(u8, args[ai], "--threshold-db") and ai + 1 < args.len) {
+                ai += 1;
+                cfg.threshold_db = try std.fmt.parseFloat(f32, args[ai]);
+            } else if (std.mem.eql(u8, args[ai], "--min-silence-ms") and ai + 1 < args.len) {
+                ai += 1;
+                cfg.min_silence_ms = try std.fmt.parseInt(u32, args[ai], 10);
+            } else if (std.mem.eql(u8, args[ai], "--min-speech-ms") and ai + 1 < args.len) {
+                ai += 1;
+                cfg.min_speech_ms = try std.fmt.parseInt(u32, args[ai], 10);
+            }
+        }
+        const bytes = try readModelFile(io, arena, in_path);
+        const w = try tensor.formats.wav.parse(bytes);
+        const mono = try w.readMonoF32Alloc(arena);
+        const segs = try tensor.spectral.vadEnergySegments(arena, mono, w.sample_rate, cfg);
+        std.Io.Dir.cwd().createDirPath(io, out_dir) catch {};
+        const sr_f: f64 = @floatFromInt(w.sample_rate);
+        for (segs, 0..) |seg, idx| {
+            const seg_wav = try tensor.formats.wav.writePcm16ToBytes(arena, mono[seg.start_sample..seg.end_sample], w.sample_rate, 1);
+            const seg_path = try std.fmt.allocPrint(arena, "{s}/seg_{d:0>4}.wav", .{ out_dir, idx });
+            const f = try std.Io.Dir.cwd().createFile(io, seg_path, .{ .truncate = true });
+            defer f.close(io);
+            try f.writeStreamingAll(io, seg_wav);
+            try out.print("  {s}: {d:.2}s .. {d:.2}s ({d} samples)\n", .{
+                seg_path,
+                @as(f64, @floatFromInt(seg.start_sample)) / sr_f,
+                @as(f64, @floatFromInt(seg.end_sample)) / sr_f,
+                seg.end_sample - seg.start_sample,
+            });
+        }
+        try out.print("split {s} -> {d} segments in {s}\n", .{ in_path, segs.len, out_dir });
+        try out.flush();
+        return;
+    }
+
     try printUsage(out);
     try out.flush();
 }
@@ -603,6 +644,7 @@ fn printUsage(out: anytype) !void {
         \\  convert <in.gguf|in.safetensors|in.npy> <out.safetensors> [--dtype f32|f16|bf16]
         \\  export-npy <in.safetensors|in.gguf> <tensor_name> <out.npy>
         \\  wav-info <audio.wav> [--json]
+        \\  split-wav <in.wav> <out_dir> [--threshold-db -35] [--min-silence-ms 300] [--min-speech-ms 150]
         \\  quantize <in.safetensors|in.gguf> <out.gguf> [--type q8_0|q6_k|q5_k|q5_1|q5_0|q4_k|q4_1|q4_0|q3_k|q2_k|f16|bf16|f32]
         \\
     , .{});
