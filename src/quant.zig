@@ -538,13 +538,157 @@ pub fn quantizeRowQ6_K(src: []const f32, dst: []u8) void {
     }
 }
 
-/// Quantize a single float32 row into any supported GGML QuantType (`F32`, `F16`, `BF16`,
-/// `Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q4_K`, `Q5_K`, `Q6_K`).
-pub fn quantizeRow(qtype: QuantType, src: []const f32, dst: []u8) !void {
-    switch (qtype) {
-        .f32, .f16, .bf16, .q8_0, .q4_0, .q4_1, .q5_0, .q5_1, .q4_k, .q5_k, .q6_k => {},
-        else => return error.UnsupportedQuantType,
+/// Quantize a float32 row (`k` elements, multiple of 256) into GGML `Q2_K` superblocks (84 bytes / 256 weights).
+pub fn quantizeRowQ2_K(src: []const f32, dst: []u8) void {
+    const nb = src.len / 256;
+    for (0..nb) |b| {
+        const x = src[b * 256 ..][0..256];
+        const blk = dst[b * 84 ..][0..84];
+        const scales = blk[0..16];
+        const qs = blk[16..80];
+
+        var raw_sc: [16]f32 = undefined;
+        var raw_min: [16]f32 = undefined;
+        var max_sc: f32 = 0.0;
+        var max_min: f32 = 0.0;
+        for (0..16) |g| {
+            const sub = x[g * 16 ..][0..16];
+            var vmin: f32 = 0.0;
+            var vmax: f32 = sub[0];
+            for (sub) |v| {
+                if (v < vmin) vmin = v;
+                if (v > vmax) vmax = v;
+            }
+            const m = -vmin;
+            const sc = (vmax - vmin) / 3.0;
+            raw_sc[g] = sc;
+            raw_min[g] = m;
+            if (sc > max_sc) max_sc = sc;
+            if (m > max_min) max_min = m;
+        }
+
+        const d: f32 = max_sc / 15.0;
+        const dmin: f32 = max_min / 15.0;
+        writeF16(blk[80..82], d);
+        writeF16(blk[82..84], dmin);
+        const d_f32 = readF16(blk[80..82]);
+        const dmin_f32 = readF16(blk[82..84]);
+        const inv_d: f32 = if (d_f32 != 0.0) 1.0 / d_f32 else 0.0;
+        const inv_dm: f32 = if (dmin_f32 != 0.0) 1.0 / dmin_f32 else 0.0;
+
+        var q_all: [256]u8 = undefined;
+        for (0..16) |g| {
+            const sc_q: u8 = @intFromFloat(std.math.clamp(@round(raw_sc[g] * inv_d), 0.0, 15.0));
+            const mn_q: u8 = @intFromFloat(std.math.clamp(@round(raw_min[g] * inv_dm), 0.0, 15.0));
+            scales[g] = (sc_q & 0x0F) | ((mn_q & 0x0F) << 4);
+            const eff_d = d_f32 * @as(f32, @floatFromInt(sc_q));
+            const eff_m = dmin_f32 * @as(f32, @floatFromInt(mn_q));
+            const inv_eff: f32 = if (eff_d != 0.0) 1.0 / eff_d else 0.0;
+            const sub = x[g * 16 ..][0..16];
+            for (0..16) |l| {
+                q_all[g * 16 + l] = @intFromFloat(std.math.clamp(@round((sub[l] + eff_m) * inv_eff), 0.0, 3.0));
+            }
+        }
+
+        @memset(qs, 0);
+        for (0..2) |half_i| {
+            const q_off = half_i * 32;
+            for (0..4) |s| {
+                const shift: u3 = @intCast(s * 2);
+                const y0 = half_i * 128 + s * 32;
+                const y1 = y0 + 16;
+                for (0..16) |l| {
+                    qs[q_off + l] |= (q_all[y0 + l] & 3) << shift;
+                    qs[q_off + 16 + l] |= (q_all[y1 + l] & 3) << shift;
+                }
+            }
+        }
     }
+}
+
+/// Quantize a float32 row (`k` elements, multiple of 256) into GGML `Q3_K` superblocks (110 bytes / 256 weights).
+pub fn quantizeRowQ3_K(src: []const f32, dst: []u8) void {
+    const nb = src.len / 256;
+    for (0..nb) |b| {
+        const x = src[b * 256 ..][0..256];
+        const blk = dst[b * 110 ..][0..110];
+        const hmask = blk[0..32];
+        const qs = blk[32..96];
+        const raw_sc_out = blk[96..108];
+
+        var raw_sc: [16]f32 = undefined;
+        var max_abs_sc: f32 = 0.0;
+        for (0..16) |g| {
+            const sub = x[g * 16 ..][0..16];
+            var amax: f32 = 0.0;
+            var signed_max: f32 = 0.0;
+            for (sub) |v| {
+                const av = @abs(v);
+                if (av > amax) {
+                    amax = av;
+                    signed_max = v;
+                }
+            }
+            const sc = signed_max / -4.0;
+            raw_sc[g] = sc;
+            if (@abs(sc) > max_abs_sc) max_abs_sc = @abs(sc);
+        }
+
+        const d_all: f32 = max_abs_sc / 31.0;
+        writeF16(blk[108..110], d_all);
+        const d_f32 = readF16(blk[108..110]);
+        const inv_d: f32 = if (d_f32 != 0.0) 1.0 / d_f32 else 0.0;
+
+        var sc_u: [16]u8 = undefined;
+        var q_all: [256]u8 = undefined; // biased [0..7] representing signed [-4..+3]
+        for (0..16) |g| {
+            const isc: i32 = @intFromFloat(std.math.clamp(@round(raw_sc[g] * inv_d), -31.0, 31.0));
+            sc_u[g] = @intCast(isc + 32);
+            const eff_sc = d_f32 * @as(f32, @floatFromInt(isc));
+            const inv_eff: f32 = if (eff_sc != 0.0) 1.0 / eff_sc else 0.0;
+            const sub = x[g * 16 ..][0..16];
+            for (0..16) |l| {
+                const qi: i32 = @intFromFloat(std.math.clamp(@round(sub[l] * inv_eff), -4.0, 3.0));
+                q_all[g * 16 + l] = @intCast(qi + 4);
+            }
+        }
+
+        // Pack 16 6-bit unsigned scales into 12 bytes matching `dequantizeQ3K`
+        for (0..4) |i| {
+            raw_sc_out[i] = (sc_u[i] & 0x0F) | ((sc_u[i + 8] & 0x0F) << 4);
+            raw_sc_out[4 + i] = (sc_u[4 + i] & 0x0F) | ((sc_u[12 + i] & 0x0F) << 4);
+            raw_sc_out[8 + i] = ((sc_u[i] >> 4) & 3) |
+                (((sc_u[4 + i] >> 4) & 3) << 2) |
+                (((sc_u[8 + i] >> 4) & 3) << 4) |
+                (((sc_u[12 + i] >> 4) & 3) << 6);
+        }
+
+        @memset(hmask, 0);
+        @memset(qs, 0);
+        var m_bit: u8 = 1;
+        for (0..2) |half_i| {
+            const q_off = half_i * 32;
+            for (0..4) |s| {
+                const shift: u3 = @intCast(s * 2);
+                const y0 = half_i * 128 + s * 32;
+                const y1 = y0 + 16;
+                for (0..16) |l| {
+                    const q0 = q_all[y0 + l];
+                    const q1 = q_all[y1 + l];
+                    qs[q_off + l] |= (q0 & 3) << shift;
+                    qs[q_off + 16 + l] |= (q1 & 3) << shift;
+                    if ((q0 & 4) != 0) hmask[l] |= m_bit;
+                    if ((q1 & 4) != 0) hmask[16 + l] |= m_bit;
+                }
+                m_bit <<= 1;
+            }
+        }
+    }
+}
+
+/// Quantize a single float32 row into any GGML QuantType (`F32`, `F16`, `BF16`,
+/// `Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`).
+pub fn quantizeRow(qtype: QuantType, src: []const f32, dst: []u8) !void {
     const be = qtype.blockElements();
     if (src.len % be != 0) return error.InvalidArgument;
     const need = qtype.rowBytes(src.len);
@@ -558,10 +702,11 @@ pub fn quantizeRow(qtype: QuantType, src: []const f32, dst: []u8) !void {
         .q4_1 => quantizeRowQ4_1(src, dst[0..need]),
         .q5_0 => quantizeRowQ5_0(src, dst[0..need]),
         .q5_1 => quantizeRowQ5_1(src, dst[0..need]),
+        .q2_k => quantizeRowQ2_K(src, dst[0..need]),
+        .q3_k => quantizeRowQ3_K(src, dst[0..need]),
         .q4_k => quantizeRowQ4_K(src, dst[0..need]),
         .q5_k => quantizeRowQ5_K(src, dst[0..need]),
         .q6_k => quantizeRowQ6_K(src, dst[0..need]),
-        else => unreachable,
     }
 }
 
@@ -3530,7 +3675,7 @@ test "quantizeRow dispatcher and BF16 NaN preservation" {
     var dummy: [64]u8 = undefined;
     try std.testing.expectError(error.InvalidArgument, quantizeRow(.q8_0, row[0..30], &dummy));
     try std.testing.expectError(error.InvalidArgument, quantizeRow(.q4_k, &row, &dummy));
-    try std.testing.expectError(error.UnsupportedQuantType, quantizeRow(.q2_k, &row, &dummy));
+    try std.testing.expectError(error.InvalidArgument, quantizeRow(.q2_k, &row, &dummy));
 
     // Q4_K & Q6_K native superblock quantizer round-trip + fused dot accuracy
     var prng = std.Random.DefaultPrng.init(2026);
@@ -3572,4 +3717,18 @@ test "quantizeRow dispatcher and BF16 NaN preservation" {
     try std.testing.expectApproxEqAbs(ref_dot, vecDot(.q5_k, &q5k_buf, &x256, &xq8), 0.6);
     const m5k = quantErrorMetrics(&w256, &dq256);
     try std.testing.expect(m5k.sqnr_db > 25.0);
+
+    var q3k_buf: [110]u8 = undefined;
+    try quantizeRow(.q3_k, &w256, &q3k_buf);
+    dequantizeRow(.q3_k, &q3k_buf, &dq256);
+    const m3k = quantErrorMetrics(&w256, &dq256);
+    try std.testing.expect(m3k.sqnr_db > 12.0);
+    try std.testing.expectApproxEqAbs(ref_dot, vecDot(.q3_k, &q3k_buf, &x256, null), 2.5);
+
+    var q2k_buf: [84]u8 = undefined;
+    try quantizeRow(.q2_k, &w256, &q2k_buf);
+    dequantizeRow(.q2_k, &q2k_buf, &dq256);
+    const m2k = quantErrorMetrics(&w256, &dq256);
+    try std.testing.expect(m2k.sqnr_db > 8.0);
+    try std.testing.expectApproxEqAbs(ref_dot, vecDot(.q2_k, &q2k_buf, &x256, null), 3.5);
 }
