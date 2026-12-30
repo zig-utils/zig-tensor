@@ -2151,3 +2151,278 @@ test "RopeCache parity, gatherRows, repeatKV, and causalMaskInplace" {
     try std.testing.expect(math.isNegativeInf(sc[4 + 3]));
     try std.testing.expectEqual(@as(f32, 1.0), sc[8 + 3]);
 }
+
+inline fn simdDotF32F16(a: []const f32, b: []const f16) f32 {
+    var acc: Vec = @splat(0.0);
+    var i: usize = 0;
+    while (i + VecLen <= a.len) : (i += VecLen) {
+        const av: Vec = a[i..][0..VecLen].*;
+        const bh: @Vector(VecLen, f16) = b[i..][0..VecLen].*;
+        const bv: Vec = @floatCast(bh);
+        acc = @mulAdd(Vec, av, bv, acc);
+    }
+    var sum = @reduce(.Add, acc);
+    while (i < a.len) : (i += 1) sum += a[i] * @as(f32, @floatCast(b[i]));
+    return sum;
+}
+
+inline fn simdAxpyF16(dst: []f32, scale: f32, src: []const f16) void {
+    const sv: Vec = @splat(scale);
+    var i: usize = 0;
+    while (i + VecLen <= dst.len) : (i += VecLen) {
+        const sh: @Vector(VecLen, f16) = src[i..][0..VecLen].*;
+        const sf: Vec = @floatCast(sh);
+        dst[i..][0..VecLen].* = @mulAdd(Vec, sv, sf, dst[i..][0..VecLen].*);
+    }
+    while (i < dst.len) : (i += 1) dst[i] += scale * @as(f32, @floatCast(src[i]));
+}
+
+/// Zero-allocation online-softmax GQA/MHA attention reading FP16 K/V directly from `SelfKVCacheF16`
+/// without materializing an FP32 copy (2x lower KV cache memory bandwidth!).
+/// - `q`, `out`: `[q_len, n_q_heads * head_dim]`
+/// - `k_f16`, `v_f16`: `[kv_len, n_kv_heads * head_dim]`
+pub fn flashAttentionF16Kv(
+    q: []const f32,
+    k_f16: []const f16,
+    v_f16: []const f16,
+    out: []f32,
+    q_len: usize,
+    kv_len: usize,
+    n_q_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    causal: bool,
+    q_offset: usize,
+    window_size: usize,
+) !void {
+    if (n_q_heads == 0 or n_kv_heads == 0 or head_dim == 0 or n_q_heads % n_kv_heads != 0) return error.InvalidArgument;
+    if (q_len == 0 or kv_len == 0) return;
+    const d_q = n_q_heads * head_dim;
+    const d_kv = n_kv_heads * head_dim;
+    std.debug.assert(q.len >= q_len * d_q and out.len >= q_len * d_q);
+    std.debug.assert(k_f16.len >= kv_len * d_kv and v_f16.len >= kv_len * d_kv);
+
+    const group_size = n_q_heads / n_kv_heads;
+    const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim)));
+
+    for (0..n_q_heads) |h| {
+        const kv_h = h / group_size;
+        const q_off_h = h * head_dim;
+        const kv_off_h = kv_h * head_dim;
+        for (0..q_len) |i| {
+            const qi = q[i * d_q + q_off_h ..][0..head_dim];
+            const oi = out[i * d_q + q_off_h ..][0..head_dim];
+            @memset(oi, 0.0);
+
+            const q_pos = q_offset + i;
+            const k_end = if (causal) @min(kv_len, q_pos + 1) else kv_len;
+            const k_start = if (window_size > 0 and q_pos + 1 > window_size)
+                @min(k_end, q_pos + 1 - window_size)
+            else
+                0;
+            if (k_start >= k_end) continue;
+
+            var m_i: f32 = -math.inf(f32);
+            var l_i: f32 = 0.0;
+            for (k_start..k_end) |j| {
+                const kj = k_f16[j * d_kv + kv_off_h ..][0..head_dim];
+                const vj = v_f16[j * d_kv + kv_off_h ..][0..head_dim];
+                const s = simdDotF32F16(qi, kj) * scale;
+                const m_new = @max(m_i, s);
+                const alpha = if (math.isFinite(m_i)) @exp(m_i - m_new) else 0.0;
+                const p = @exp(s - m_new);
+                if (alpha != 1.0) scaleInplace(oi, alpha);
+                simdAxpyF16(oi, p, vj);
+                l_i = l_i * alpha + p;
+                m_i = m_new;
+            }
+            if (l_i > 0.0) scaleInplace(oi, 1.0 / l_i);
+        }
+    }
+}
+
+/// Fused Residual-Add + RMSNorm: updates `x[r, c] += residual[r, c]` and writes
+/// `y[r, c] = (x[r, c] / rms(x[r])) * gamma[c]` in a single L1-resident pass per row.
+pub fn rmsNormResidualInplace(
+    x: []f32,
+    residual: []const f32,
+    gamma: []const f32,
+    y: []f32,
+    rows: usize,
+    d: usize,
+    eps: f32,
+) void {
+    if (rows == 0 or d == 0) return;
+    std.debug.assert(x.len >= rows * d and residual.len >= rows * d and gamma.len >= d and y.len >= rows * d);
+    const inv_d: f64 = 1.0 / @as(f64, @floatFromInt(d));
+    for (0..rows) |r| {
+        const xrow = x[r * d .. (r + 1) * d];
+        const rrow = residual[r * d .. (r + 1) * d];
+        const yrow = y[r * d .. (r + 1) * d];
+        var sq_v: @Vector(4, f64) = @splat(0.0);
+        var c: usize = 0;
+        while (c + 4 <= d) : (c += 4) {
+            const xv: @Vector(4, f32) = xrow[c..][0..4].*;
+            const rv: @Vector(4, f32) = rrow[c..][0..4].*;
+            const sum = xv + rv;
+            xrow[c..][0..4].* = sum;
+            const sd: @Vector(4, f64) = sum;
+            sq_v = @mulAdd(@Vector(4, f64), sd, sd, sq_v);
+        }
+        var sq: f64 = @reduce(.Add, sq_v);
+        while (c < d) : (c += 1) {
+            const s = xrow[c] + rrow[c];
+            xrow[c] = s;
+            sq += @as(f64, s) * @as(f64, s);
+        }
+        const inv_rms: f32 = @floatCast(1.0 / @sqrt(sq * inv_d + @as(f64, eps)));
+        const iv: Vec = @splat(inv_rms);
+        c = 0;
+        while (c + VecLen <= d) : (c += VecLen) {
+            const xv: Vec = xrow[c..][0..VecLen].*;
+            const gv: Vec = gamma[c..][0..VecLen].*;
+            yrow[c..][0..VecLen].* = xv * iv * gv;
+        }
+        while (c < d) : (c += 1) yrow[c] = xrow[c] * inv_rms * gamma[c];
+    }
+}
+
+/// Fused Residual-Add + LayerNorm: updates `x += residual` and writes `y = LayerNorm(x, gamma, beta)`.
+pub fn layerNormResidualInplace(
+    x: []f32,
+    residual: []const f32,
+    gamma: []const f32,
+    beta: ?[]const f32,
+    y: []f32,
+    rows: usize,
+    d: usize,
+    eps: f32,
+) void {
+    if (rows == 0 or d == 0) return;
+    std.debug.assert(x.len >= rows * d and residual.len >= rows * d and gamma.len >= d and y.len >= rows * d);
+    const inv_d: f64 = 1.0 / @as(f64, @floatFromInt(d));
+    for (0..rows) |r| {
+        const xrow = x[r * d .. (r + 1) * d];
+        const rrow = residual[r * d .. (r + 1) * d];
+        const yrow = y[r * d .. (r + 1) * d];
+        var sum_v: @Vector(4, f64) = @splat(0.0);
+        var c: usize = 0;
+        while (c + 4 <= d) : (c += 4) {
+            const s: @Vector(4, f32) = @as(@Vector(4, f32), xrow[c..][0..4].*) + @as(@Vector(4, f32), rrow[c..][0..4].*);
+            xrow[c..][0..4].* = s;
+            sum_v += @as(@Vector(4, f64), s);
+        }
+        var sum: f64 = @reduce(.Add, sum_v);
+        while (c < d) : (c += 1) {
+            const s = xrow[c] + rrow[c];
+            xrow[c] = s;
+            sum += s;
+        }
+        const mean = sum * inv_d;
+        const mv: @Vector(4, f64) = @splat(mean);
+        var var_v: @Vector(4, f64) = @splat(0.0);
+        c = 0;
+        while (c + 4 <= d) : (c += 4) {
+            const xd: @Vector(4, f64) = @as(@Vector(4, f32), xrow[c..][0..4].*);
+            const diff = xd - mv;
+            var_v = @mulAdd(@Vector(4, f64), diff, diff, var_v);
+        }
+        var var_sum: f64 = @reduce(.Add, var_v);
+        while (c < d) : (c += 1) {
+            const diff = @as(f64, xrow[c]) - mean;
+            var_sum += diff * diff;
+        }
+        const inv_std: f32 = @floatCast(1.0 / @sqrt(var_sum * inv_d + @as(f64, eps)));
+        const mean_f: f32 = @floatCast(mean);
+        const mean_vf: Vec = @splat(mean_f);
+        const iv: Vec = @splat(inv_std);
+        c = 0;
+        if (beta) |b| {
+            while (c + VecLen <= d) : (c += VecLen) {
+                const xv: Vec = xrow[c..][0..VecLen].*;
+                const gv: Vec = gamma[c..][0..VecLen].*;
+                const bv: Vec = b[c..][0..VecLen].*;
+                yrow[c..][0..VecLen].* = @mulAdd(Vec, (xv - mean_vf) * iv, gv, bv);
+            }
+            while (c < d) : (c += 1) yrow[c] = ((xrow[c] - mean_f) * inv_std) * gamma[c] + b[c];
+        } else {
+            while (c + VecLen <= d) : (c += VecLen) {
+                const xv: Vec = xrow[c..][0..VecLen].*;
+                const gv: Vec = gamma[c..][0..VecLen].*;
+                yrow[c..][0..VecLen].* = (xv - mean_vf) * iv * gv;
+            }
+            while (c < d) : (c += 1) yrow[c] = ((xrow[c] - mean_f) * inv_std) * gamma[c];
+        }
+    }
+}
+
+/// Apply numerically-stable softmax independently to every row of `[rows, cols]`.
+pub fn softmaxRowsInplace(x: []f32, rows: usize, cols: usize) void {
+    for (0..rows) |r| softmaxInplace(x[r * cols .. (r + 1) * cols]);
+}
+
+/// Apply numerically-stable log-softmax independently to every row of `[rows, cols]`.
+pub fn logSoftmaxRowsInplace(x: []f32, rows: usize, cols: usize) void {
+    for (0..rows) |r| logSoftmaxInplace(x[r * cols .. (r + 1) * cols]);
+}
+
+test "flashAttentionF16Kv, fused residual norms, and batched row softmax" {
+    var prng = std.Random.DefaultPrng.init(555);
+    const rng = prng.random();
+    const QLen = 3;
+    const KVLen = 6;
+    const NQ = 4;
+    const NKV = 2;
+    const HD = 8;
+
+    var q: [QLen * NQ * HD]f32 = undefined;
+    var k_f32: [KVLen * NKV * HD]f32 = undefined;
+    var v_f32: [KVLen * NKV * HD]f32 = undefined;
+    var k_f16: [KVLen * NKV * HD]f16 = undefined;
+    var v_f16: [KVLen * NKV * HD]f16 = undefined;
+    for (&q) |*v| v.* = rng.float(f32) - 0.5;
+    for (0..k_f32.len) |i| {
+        const kv = rng.float(f32) - 0.5;
+        const vv = rng.float(f32) - 0.5;
+        k_f16[i] = @floatCast(kv);
+        v_f16[i] = @floatCast(vv);
+        k_f32[i] = @floatCast(k_f16[i]);
+        v_f32[i] = @floatCast(v_f16[i]);
+    }
+
+    var out_ref: [QLen * NQ * HD]f32 = undefined;
+    var out_f16: [QLen * NQ * HD]f32 = undefined;
+    try flashAttentionGqaMT(&q, &k_f32, &v_f32, &out_ref, QLen, KVLen, NQ, NKV, HD, true, 3, 4, 1);
+    try flashAttentionF16Kv(&q, &k_f16, &v_f16, &out_f16, QLen, KVLen, NQ, NKV, HD, true, 3, 4);
+    for (out_ref, out_f16) |want, got| try std.testing.expectApproxEqAbs(want, got, 1e-4);
+
+    // Fused residual RMSNorm & LayerNorm match separate add + norm
+    var x1 = [_]f32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 };
+    var x2 = x1;
+    const res = [_]f32{ 0.5, -0.5, 1.0, -1.0, 0.25, 0.5, -0.5, 1.0, -1.0, 0.25 };
+    const gamma = [_]f32{ 1.2, 0.8, 1.0, 1.5, 0.5 };
+    const beta = [_]f32{ 0.1, -0.1, 0.2, -0.2, 0.0 };
+    var y_fused: [10]f32 = undefined;
+    var y_ref: [10]f32 = undefined;
+
+    rmsNormResidualInplace(&x1, &res, &gamma, &y_fused, 2, 5, 1e-5);
+    addInplace(&x2, &res);
+    rmsNorm(&x2, &gamma, &y_ref, 2, 5, 1e-5);
+    for (x1, x2) |a_v, b_v| try std.testing.expectApproxEqAbs(a_v, b_v, 1e-5);
+    for (y_ref, y_fused) |a_v, b_v| try std.testing.expectApproxEqAbs(a_v, b_v, 1e-5);
+
+    var lx1 = x1;
+    var lx2 = x1;
+    layerNormResidualInplace(&lx1, &res, &gamma, &beta, &y_fused, 2, 5, 1e-5);
+    addInplace(&lx2, &res);
+    layerNorm(&lx2, &gamma, &beta, &y_ref, 2, 5, 1e-5);
+    for (y_ref, y_fused) |a_v, b_v| try std.testing.expectApproxEqAbs(a_v, b_v, 1e-5);
+
+    // Batched row softmax & log-softmax
+    var rows_sm = [_]f32{ 1, 2, 3, -1, 0, 1 };
+    var rows_lsm = rows_sm;
+    softmaxRowsInplace(&rows_sm, 2, 3);
+    logSoftmaxRowsInplace(&rows_lsm, 2, 3);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), rows_sm[0] + rows_sm[1] + rows_sm[2], 1e-5);
+    try std.testing.expectApproxEqAbs(@log(rows_sm[4]), rows_lsm[4], 1e-5);
+}
