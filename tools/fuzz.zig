@@ -105,7 +105,7 @@ pub fn main(init: std.process.Init) !void {
             }
             var x_q8: [8 * 34]u8 = undefined;
             tensor.quant.quantizeRowQ8_0(&x, &x_q8);
-            const qtypes = [_]tensor.QuantType{ .f32, .f16, .bf16, .q8_0, .q4_0, .q4_1, .q5_0, .q5_1, .q4_k, .q5_k, .q6_k };
+            const qtypes = [_]tensor.QuantType{ .f32, .f16, .bf16, .q8_0, .q4_0, .q4_1, .q5_0, .q5_1, .q2_k, .q3_k, .q4_k, .q5_k, .q6_k };
             const qt = qtypes[(iter >> 4) % qtypes.len];
             var qbuf: [1024]u8 = undefined;
             var dq: [256]f32 = undefined;
@@ -137,6 +137,9 @@ pub fn main(init: std.process.Init) !void {
             tensor.ops.geluInplace(g[0..n]);
             tensor.ops.geluApproxInplace(g[0..n]);
             tensor.ops.siluInplace(g[0..n]);
+            tensor.tts_ops.hardSwishInplace(g[0..n]);
+            tensor.tts_ops.eluInplace(g[0..n], 1.0);
+            tensor.tts_ops.geluQuickInplace(g[0..n]);
             for (g[0..n]) |v| if (!std.math.isFinite(v)) return error.NonFiniteActivation;
             const ent = tensor.sampling.softmaxEntropy(vals[0..n]);
             if (!std.math.isFinite(ent) or ent < 0.0) return error.InvalidEntropy;
@@ -147,6 +150,8 @@ pub fn main(init: std.process.Init) !void {
             if (!std.math.isFinite(bce) or bce < 0.0) return error.InvalidBce;
             const fl = tensor.autograd.focalLossAndGrad(vals[0..n], targets[0..n], 0.25, 2.0, bce_g[0..n]);
             if (!std.math.isFinite(fl) or fl < 0.0) return error.InvalidFocal;
+            const ls_ce = try tensor.autograd.labelSmoothedCrossEntropyLossAndGrad(vals[0..n], 0, 0.1, bce_g[0..n]);
+            if (!std.math.isFinite(ls_ce)) return error.InvalidLabelSmoothedCe;
             const flat = tensor.spectral.spectralFlatness(vals[0..n]);
             if (!std.math.isFinite(flat) or flat < 0.0 or flat > 1.0) return error.InvalidFlatness;
             const cent = tensor.spectral.spectralCentroid(vals[0..n], 16000, 128);
@@ -162,6 +167,7 @@ pub fn main(init: std.process.Init) !void {
             tensor.spectral.fadeInOutInplace(faded[0..n], @min(n, 4), @min(n, 4));
             for (faded[0..n]) |v| if (!std.math.isFinite(v)) return error.NonFiniteFade;
             var samp = vals;
+            tensor.sampling.applyNoRepeatNgram(samp[0..n], &.{ 0, 0 }, 2);
             const tok = try tensor.sampling.sampleToken(init.gpa, samp[0..n], .{
                 .temperature = 0.8,
                 .top_k = @min(n, 8),
