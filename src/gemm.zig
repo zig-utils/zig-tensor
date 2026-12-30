@@ -1202,6 +1202,100 @@ pub fn loraBackward(
     }
 }
 
+pub const Activation = enum {
+    none,
+    relu,
+    silu,
+    gelu_approx,
+};
+
+/// Linear projection `Y = act(X @ W^T + bias)` with fused SIMD post-activation.
+pub fn linearForwardAct(
+    m: usize,
+    w: *const WeightMatrix,
+    x: []const f32,
+    bias: ?[]const f32,
+    y: []f32,
+    act: Activation,
+    n_threads: usize,
+) void {
+    linearForward(m, w, x, bias, y, n_threads);
+    const total = m * w.rows;
+    if (total == 0 or act == .none) return;
+    const ys = y[0..total];
+    switch (act) {
+        .none => {},
+        .relu => {
+            const zero: Vec = @splat(0.0);
+            var i: usize = 0;
+            while (i + VecLen <= ys.len) : (i += VecLen) {
+                const v: Vec = ys[i..][0..VecLen].*;
+                ys[i..][0..VecLen].* = @max(zero, v);
+            }
+            while (i < ys.len) : (i += 1) ys[i] = @max(0.0, ys[i]);
+        },
+        .silu => {
+            const one: Vec = @splat(1.0);
+            const lo: Vec = @splat(-80.0);
+            const hi: Vec = @splat(80.0);
+            var i: usize = 0;
+            while (i + VecLen <= ys.len) : (i += VecLen) {
+                const v: Vec = ys[i..][0..VecLen].*;
+                const sig = one / (one + @exp(-@min(hi, @max(lo, v))));
+                ys[i..][0..VecLen].* = v * sig;
+            }
+            while (i < ys.len) : (i += 1) {
+                const v = ys[i];
+                ys[i] = v / (1.0 + @exp(-std.math.clamp(v, -80.0, 80.0)));
+            }
+        },
+        .gelu_approx => {
+            const half: Vec = @splat(0.5);
+            const one: Vec = @splat(1.0);
+            const neg_one: Vec = @splat(-1.0);
+            const zero: Vec = @splat(0.0);
+            const neg_two: Vec = @splat(-2.0);
+            const max_ax: Vec = @splat(20.0);
+            const c0: Vec = @splat(0.7978845608028654);
+            const c1: Vec = @splat(0.044715);
+            var i: usize = 0;
+            while (i + VecLen <= ys.len) : (i += VecLen) {
+                const v: Vec = ys[i..][0..VecLen].*;
+                const inner = c0 * (v + c1 * v * v * v);
+                const ax = @min(max_ax, @abs(inner));
+                const e = @exp(neg_two * ax);
+                const mag = (one - e) / (one + e);
+                const th = @select(f32, inner < zero, neg_one * mag, mag);
+                ys[i..][0..VecLen].* = half * v * (one + th);
+            }
+            while (i < ys.len) : (i += 1) {
+                const v = ys[i];
+                const inner = 0.7978845608028654 * (v + 0.044715 * v * v * v);
+                ys[i] = 0.5 * v * (1.0 + std.math.tanh(inner));
+            }
+        },
+    }
+}
+
+/// BLAS SGER rank-1 outer product update (SIMD): `out[i, j] += alpha * x[i] * y[j]`.
+pub fn outerProductAdd(m: usize, n: usize, alpha: f32, x: []const f32, y: []const f32, out: []f32) void {
+    if (m == 0 or n == 0 or alpha == 0.0) return;
+    std.debug.assert(x.len >= m and y.len >= n and out.len >= m * n);
+    for (0..m) |i| {
+        const s = alpha * x[i];
+        if (s == 0.0) continue;
+        const sv: Vec = @splat(s);
+        const row = out[i * n .. (i + 1) * n];
+        var j: usize = 0;
+        while (j + VecLen <= n) : (j += VecLen) {
+            const rv: Vec = row[j..][0..VecLen].*;
+            const yv: Vec = y[j..][0..VecLen].*;
+            row[j..][0..VecLen].* = @mulAdd(Vec, sv, yv, rv);
+        }
+        while (j < n) : (j += 1) row[j] += s * y[j];
+    }
+}
+
 test "linearForward with F32, Q8_0, and LoRA matches exact reference" {
     const a = std.testing.allocator;
     const M = 4;
@@ -1542,4 +1636,22 @@ test "loraBackward matches finite differences and trains Q8_0 QLoRA adapter" {
     }
     try std.testing.expect(initial_loss > 0.05);
     try std.testing.expect(final_loss < initial_loss * 0.05);
+
+    // linearForwardAct (.relu, .silu, .gelu_approx) and outerProductAdd
+    var y_lin: [M * N]f32 = undefined;
+    var y_act: [M * N]f32 = undefined;
+    linearForward(M, &wm, &x, null, &y_lin, 1);
+    linearForwardAct(M, &wm, &x, null, &y_act, .relu, 1);
+    for (y_lin, y_act) |raw, got| try std.testing.expectApproxEqAbs(@max(0.0, raw), got, 1e-5);
+    linearForwardAct(M, &wm, &x, null, &y_act, .silu, 1);
+    for (y_lin, y_act) |raw, got| try std.testing.expectApproxEqAbs(raw / (1.0 + @exp(-raw)), got, 1e-5);
+    linearForwardAct(M, &wm, &x, null, &y_act, .gelu_approx, 1);
+    for (y_lin, y_act) |raw, got| {
+        const inner = 0.7978845608028654 * (raw + 0.044715 * raw * raw * raw);
+        try std.testing.expectApproxEqAbs(0.5 * raw * (1.0 + std.math.tanh(inner)), got, 1e-5);
+    }
+
+    var mat: [2 * 5]f32 = @splat(1.0);
+    outerProductAdd(2, 5, 2.0, &.{ 1, -1 }, &.{ 1, 2, 3, 4, 5 }, &mat);
+    try std.testing.expectEqualSlices(f32, &.{ 3, 5, 7, 9, 11, -1, -3, -5, -7, -9 }, &mat);
 }
