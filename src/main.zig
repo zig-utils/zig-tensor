@@ -378,6 +378,53 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
+    if (std.mem.eql(u8, cmd, "wav-info") and args.len >= 3) {
+        const path = args[2];
+        var json_out = false;
+        for (args[3..]) |arg| {
+            if (std.mem.eql(u8, arg, "--json")) json_out = true;
+        }
+        const bytes = try readModelFile(io, arena, path);
+        const w = try tensor.formats.wav.parse(bytes);
+        const mono = try w.readMonoF32Alloc(arena);
+        const rms = tensor.spectral.rmsEnergy(mono);
+        const rms_db = tensor.spectral.amplitudeToDb(rms);
+        const zcr = tensor.spectral.zeroCrossingRate(mono);
+        var peak: f32 = 0.0;
+        for (mono) |s| {
+            const av = @abs(s);
+            if (av > peak) peak = av;
+        }
+        if (json_out) {
+            try out.print("{{\"file\":\"{s}\",\"format\":\"{s}\",\"sample_rate\":{d},\"channels\":{d},\"bits_per_sample\":{d},\"frames\":{d},\"duration_s\":{d:.4},\"rms\":{d:.6},\"rms_db\":{d:.2},\"peak\":{d:.6},\"zcr\":{d:.6}}}\n", .{
+                path, @tagName(w.audio_format), w.sample_rate, w.num_channels, w.bits_per_sample, w.num_frames, w.durationSeconds(), rms, rms_db, peak, zcr,
+            });
+        } else {
+            try out.print("file: {s}\nformat: wav ({s}, {d}-bit)\nsample_rate: {d} Hz\nchannels: {d}\nframes: {d} ({d:.3}s)\nrms: {d:.5} ({d:.2} dBFS)\npeak: {d:.5}\nzcr: {d:.5}\n", .{
+                path, @tagName(w.audio_format), w.bits_per_sample, w.sample_rate, w.num_channels, w.num_frames, w.durationSeconds(), rms, rms_db, peak, zcr,
+            });
+        }
+        try out.flush();
+        return;
+    }
+
+    if (std.mem.eql(u8, cmd, "export-npy") and args.len >= 5) {
+        const in_path = args[2];
+        const tensor_name = args[3];
+        const out_path = args[4];
+        const in_bytes = try readModelFile(io, arena, in_path);
+        const npy_bytes = try exportTensorToNpyBytes(arena, in_bytes, tensor_name);
+        if (std.fs.path.dirname(out_path)) |dir| {
+            if (dir.len > 0) std.Io.Dir.cwd().createDirPath(io, dir) catch {};
+        }
+        const out_file = try std.Io.Dir.cwd().createFile(io, out_path, .{ .truncate = true });
+        defer out_file.close(io);
+        try out_file.writeStreamingAll(io, npy_bytes);
+        try out.print("exported '{s}' from {s} -> {s} ({d} bytes)\n", .{ tensor_name, in_path, out_path, npy_bytes.len });
+        try out.flush();
+        return;
+    }
+
     try printUsage(out);
     try out.flush();
 }
@@ -487,9 +534,35 @@ fn printUsage(out: anytype) !void {
         \\  validate <model>
         \\  diff <model_a> <model_b>
         \\  convert <in.gguf|in.safetensors|in.npy> <out.safetensors> [--dtype f32|f16|bf16]
+        \\  export-npy <in.safetensors|in.gguf> <tensor_name> <out.npy>
+        \\  wav-info <audio.wav> [--json]
         \\  quantize <in.safetensors|in.gguf> <out.gguf> [--type q8_0|q6_k|q5_k|q5_1|q5_0|q4_k|q4_1|q4_0|f16|bf16|f32]
         \\
     , .{});
+}
+
+fn exportTensorToNpyBytes(allocator: std.mem.Allocator, in_bytes: []const u8, tensor_name: []const u8) ![]u8 {
+    switch (tensor.formats.ggml.detectFormat(in_bytes)) {
+        .safetensors => {
+            var parsed = try tensor.formats.safetensors.parseHeader(allocator, in_bytes);
+            defer parsed.deinit(allocator);
+            const entry = parsed.entries.get(tensor_name) orelse return error.TensorNotFound;
+            const vals = try parsed.readF32Alloc(allocator, tensor_name);
+            defer allocator.free(vals);
+            return tensor.formats.npy.writeF32ToBytes(allocator, entry.shape, vals);
+        },
+        .gguf => {
+            var parsed = try tensor.formats.gguf.parse(allocator, in_bytes);
+            defer parsed.deinit();
+            const info = parsed.tensors.get(tensor_name) orelse return error.TensorNotFound;
+            const vals = try parsed.readF32Alloc(allocator, tensor_name);
+            defer allocator.free(vals);
+            var shape: [4]usize = undefined;
+            for (0..info.n_dims) |d| shape[d] = info.ne[info.n_dims - 1 - d];
+            return tensor.formats.npy.writeF32ToBytes(allocator, shape[0..info.n_dims], vals);
+        },
+        else => return error.InvalidModel,
+    }
 }
 
 fn parseDenseDtypeArg(s: []const u8) !tensor.QuantType {
@@ -664,4 +737,12 @@ test "parseQuantArg, shouldBlockQuantize, ValidateStats, computeTensorDiff, and 
     const out_vals = try parsed.readF32Alloc(aa, "tensor");
     try std.testing.expectEqualSlices(usize, &.{ 2, 3 }, parsed.entries.get("tensor").?.shape);
     for (vals, out_vals) |want, got| try std.testing.expectApproxEqAbs(want, got, 1e-2);
+
+    // End-to-end safetensors -> export-npy round-trip
+    const exported = try exportTensorToNpyBytes(aa, st_bytes, "tensor");
+    const parsed_npy = try tensor.formats.npy.parse(exported);
+    try std.testing.expectEqualSlices(usize, &.{ 2, 3 }, parsed_npy.shapeSlice());
+    const npy_vals = try parsed_npy.readF32Alloc(aa);
+    for (vals, npy_vals) |want, got| try std.testing.expectApproxEqAbs(want, got, 1e-2);
+    try std.testing.expectError(error.TensorNotFound, exportTensorToNpyBytes(aa, st_bytes, "missing"));
 }
