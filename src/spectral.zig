@@ -1647,3 +1647,135 @@ test "applyGainDbInplace, mixAudioInplace, crossfadeAppend, and melFilterbank" {
     }
     try std.testing.expect(total_w > 0.1);
 }
+
+pub const AudioSegment = struct {
+    start_sample: usize,
+    end_sample: usize,
+};
+
+pub const VadConfig = struct {
+    frame_ms: u32 = 20,
+    threshold_db: f32 = -35.0,
+    min_speech_ms: u32 = 150,
+    min_silence_ms: u32 = 300,
+    pad_ms: u32 = 50,
+};
+
+/// Zero-dependency energy Voice Activity Detector returning merged, padded active speech segments.
+/// Bridges short internal pauses `< min_silence_ms` and discards brief clicks `< min_speech_ms`.
+pub fn vadEnergySegments(
+    allocator: std.mem.Allocator,
+    pcm: []const f32,
+    sample_rate: u32,
+    cfg: VadConfig,
+) ![]AudioSegment {
+    if (sample_rate == 0 or cfg.frame_ms == 0) return error.InvalidArgument;
+    if (pcm.len == 0) return allocator.alloc(AudioSegment, 0);
+
+    const frame_len: usize = @max(1, (@as(usize, sample_rate) * cfg.frame_ms) / 1000);
+    const min_speech_samples: usize = (@as(usize, sample_rate) * cfg.min_speech_ms) / 1000;
+    const min_silence_samples: usize = (@as(usize, sample_rate) * cfg.min_silence_ms) / 1000;
+    const pad_samples: usize = (@as(usize, sample_rate) * cfg.pad_ms) / 1000;
+    const thresh = dbToAmplitude(cfg.threshold_db);
+
+    var raw: std.ArrayList(AudioSegment) = .empty;
+    defer raw.deinit(allocator);
+
+    var in_speech = false;
+    var seg_start: usize = 0;
+    var pos: usize = 0;
+    while (pos < pcm.len) : (pos += frame_len) {
+        const end = @min(pcm.len, pos + frame_len);
+        const active = rmsEnergy(pcm[pos..end]) >= thresh;
+        if (active and !in_speech) {
+            in_speech = true;
+            seg_start = pos;
+        } else if (!active and in_speech) {
+            in_speech = false;
+            try raw.append(allocator, .{ .start_sample = seg_start, .end_sample = pos });
+        }
+    }
+    if (in_speech) {
+        try raw.append(allocator, .{ .start_sample = seg_start, .end_sample = pcm.len });
+    }
+    if (raw.items.len == 0) return allocator.alloc(AudioSegment, 0);
+
+    // Bridge gaps shorter than min_silence_samples
+    var merged: std.ArrayList(AudioSegment) = .empty;
+    defer merged.deinit(allocator);
+    try merged.append(allocator, raw.items[0]);
+    for (raw.items[1..]) |seg| {
+        const last = &merged.items[merged.items.len - 1];
+        if (seg.start_sample <= last.end_sample + min_silence_samples) {
+            last.end_sample = @max(last.end_sample, seg.end_sample);
+        } else {
+            try merged.append(allocator, seg);
+        }
+    }
+
+    // Filter out short bursts, apply padding, and re-merge any padded overlaps
+    var out: std.ArrayList(AudioSegment) = .empty;
+    errdefer out.deinit(allocator);
+    for (merged.items) |seg| {
+        if (seg.end_sample - seg.start_sample < min_speech_samples) continue;
+        const ps = if (seg.start_sample > pad_samples) seg.start_sample - pad_samples else 0;
+        const pe = @min(pcm.len, seg.end_sample + pad_samples);
+        if (out.items.len > 0 and ps <= out.items[out.items.len - 1].end_sample) {
+            out.items[out.items.len - 1].end_sample = @max(out.items[out.items.len - 1].end_sample, pe);
+        } else {
+            try out.append(allocator, .{ .start_sample = ps, .end_sample = pe });
+        }
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+/// Extract an F0 fundamental frequency contour (Hz per frame; `0.0` for unvoiced/silent frames)
+/// across a full utterance using `estimatePitchYin`.
+pub fn pitchTrackYin(
+    allocator: std.mem.Allocator,
+    pcm: []const f32,
+    sample_rate: u32,
+    frame_len: usize,
+    hop_len: usize,
+    fmin: f32,
+    fmax: f32,
+    threshold: f32,
+) ![]f32 {
+    if (frame_len < 8 or hop_len == 0 or sample_rate == 0 or fmin <= 0.0 or fmax <= fmin) return error.InvalidArgument;
+    if (pcm.len < frame_len) return allocator.alloc(f32, 0);
+    const n_frames = (pcm.len - frame_len) / hop_len + 1;
+    const f0 = try allocator.alloc(f32, n_frames);
+    errdefer allocator.free(f0);
+    for (0..n_frames) |i| {
+        const start = i * hop_len;
+        f0[i] = (try estimatePitchYin(allocator, pcm[start .. start + frame_len], sample_rate, fmin, fmax, threshold)) orelse 0.0;
+    }
+    return f0;
+}
+
+test "vadEnergySegments splits utterances cleanly and pitchTrackYin tracks 220Hz contour" {
+    const a = std.testing.allocator;
+    // 1.0s @ 16kHz: silence [0..200ms], tone1 [200..450ms], silence [450..700ms], tone2 [700..900ms], silence [900..1000ms]
+    const pcm = try a.alloc(f32, 16000);
+    defer a.free(pcm);
+    @memset(pcm, 0.0);
+    for (3200..7200) |i| pcm[i] = 0.5 * @sin(2.0 * math.pi * 220.0 * @as(f32, @floatFromInt(i)) / 16000.0);
+    for (11200..14400) |i| pcm[i] = 0.5 * @sin(2.0 * math.pi * 220.0 * @as(f32, @floatFromInt(i)) / 16000.0);
+
+    const segs = try vadEnergySegments(a, pcm, 16000, .{
+        .frame_ms = 20,
+        .threshold_db = -25.0,
+        .min_speech_ms = 100,
+        .min_silence_ms = 150,
+        .pad_ms = 20,
+    });
+    defer a.free(segs);
+    try std.testing.expectEqual(@as(usize, 2), segs.len);
+    try std.testing.expect(segs[0].start_sample <= 3200 and segs[0].end_sample >= 7200);
+    try std.testing.expect(segs[1].start_sample <= 11200 and segs[1].end_sample >= 14400);
+
+    const f0 = try pitchTrackYin(a, pcm[3200..7200], 16000, 1024, 512, 80.0, 500.0, 0.15);
+    defer a.free(f0);
+    try std.testing.expect(f0.len >= 5);
+    for (f0) |hz| try std.testing.expectApproxEqAbs(@as(f32, 220.0), hz, 2.0);
+}
