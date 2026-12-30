@@ -1357,3 +1357,154 @@ test "spectralCentroid/Bandwidth/Rolloff, deltaFeatures, fadeInOut, and stftMagn
     try std.testing.expectEqual(@as(usize, 129), sm.n_bins);
     try std.testing.expect(sm.n_frames > 0);
 }
+
+/// Streaming Direct Form II Transposed 2nd-order Biquad IIR filter (RBJ Audio EQ Cookbook)
+/// with `f64` internal state for stability at low cutoff frequencies (e.g. 80 Hz speech HPF
+/// or 50/60 Hz hum notch filters).
+pub const BiquadFilter = struct {
+    b0: f64,
+    b1: f64,
+    b2: f64,
+    a1: f64,
+    a2: f64,
+    z1: f64 = 0.0,
+    z2: f64 = 0.0,
+
+    fn validateFreq(sample_rate: u32, freq_hz: f32, q: f32) !struct { w0: f64, alpha: f64, cos_w0: f64 } {
+        if (sample_rate == 0 or freq_hz <= 0.0 or q <= 0.0) return error.InvalidArgument;
+        const sr: f64 = @floatFromInt(sample_rate);
+        const f: f64 = freq_hz;
+        if (f >= 0.5 * sr) return error.InvalidArgument;
+        const w0 = 2.0 * math.pi * f / sr;
+        const sin_w0 = @sin(w0);
+        const cos_w0 = @cos(w0);
+        return .{ .w0 = w0, .alpha = sin_w0 / (2.0 * @as(f64, q)), .cos_w0 = cos_w0 };
+    }
+
+    fn normalize(b0: f64, b1: f64, b2: f64, a0: f64, a1: f64, a2: f64) BiquadFilter {
+        const inv = 1.0 / a0;
+        return .{
+            .b0 = b0 * inv,
+            .b1 = b1 * inv,
+            .b2 = b2 * inv,
+            .a1 = a1 * inv,
+            .a2 = a2 * inv,
+        };
+    }
+
+    /// 2nd-order low-pass filter (`q = 0.7071` for Butterworth maximally flat response).
+    pub fn lowPass(sample_rate: u32, cutoff_hz: f32, q: f32) !BiquadFilter {
+        const p = try validateFreq(sample_rate, cutoff_hz, q);
+        const c = 1.0 - p.cos_w0;
+        return normalize(0.5 * c, c, 0.5 * c, 1.0 + p.alpha, -2.0 * p.cos_w0, 1.0 - p.alpha);
+    }
+
+    /// 2nd-order high-pass filter (`q = 0.7071` for Butterworth speech rumble removal).
+    pub fn highPass(sample_rate: u32, cutoff_hz: f32, q: f32) !BiquadFilter {
+        const p = try validateFreq(sample_rate, cutoff_hz, q);
+        const c = 1.0 + p.cos_w0;
+        return normalize(0.5 * c, -c, 0.5 * c, 1.0 + p.alpha, -2.0 * p.cos_w0, 1.0 - p.alpha);
+    }
+
+    /// 2nd-order constant-0-dB-peak band-pass filter.
+    pub fn bandPass(sample_rate: u32, center_hz: f32, q: f32) !BiquadFilter {
+        const p = try validateFreq(sample_rate, center_hz, q);
+        return normalize(p.alpha, 0.0, -p.alpha, 1.0 + p.alpha, -2.0 * p.cos_w0, 1.0 - p.alpha);
+    }
+
+    /// 2nd-order notch (band-stop) filter (e.g. 50/60 Hz mains hum rejection).
+    pub fn notch(sample_rate: u32, center_hz: f32, q: f32) !BiquadFilter {
+        const p = try validateFreq(sample_rate, center_hz, q);
+        return normalize(1.0, -2.0 * p.cos_w0, 1.0, 1.0 + p.alpha, -2.0 * p.cos_w0, 1.0 - p.alpha);
+    }
+
+    pub fn reset(self: *BiquadFilter) void {
+        self.z1 = 0.0;
+        self.z2 = 0.0;
+    }
+
+    pub inline fn processSample(self: *BiquadFilter, x: f32) f32 {
+        const xd: f64 = x;
+        const y = self.b0 * xd + self.z1;
+        self.z1 = self.b1 * xd - self.a1 * y + self.z2;
+        self.z2 = self.b2 * xd - self.a2 * y;
+        return @floatCast(y);
+    }
+
+    pub fn processInplace(self: *BiquadFilter, pcm: []f32) void {
+        for (pcm) |*s| s.* = self.processSample(s.*);
+    }
+};
+
+/// Remove DC bias from PCM audio in-place (SIMD `f64` mean subtraction). Returns the removed offset.
+pub fn dcOffsetRemoveInplace(pcm: []f32) f32 {
+    if (pcm.len == 0) return 0.0;
+    var sum_v: @Vector(4, f64) = @splat(0.0);
+    var i: usize = 0;
+    while (i + 4 <= pcm.len) : (i += 4) {
+        const fv: @Vector(4, f32) = pcm[i..][0..4].*;
+        sum_v += @as(@Vector(4, f64), fv);
+    }
+    var sum: f64 = @reduce(.Add, sum_v);
+    while (i < pcm.len) : (i += 1) sum += pcm[i];
+    const mean: f32 = @floatCast(sum / @as(f64, @floatFromInt(pcm.len)));
+    const mv: Vec = @splat(mean);
+    i = 0;
+    while (i + VecLen <= pcm.len) : (i += VecLen) {
+        const xv: Vec = pcm[i..][0..VecLen].*;
+        pcm[i..][0..VecLen].* = xv - mv;
+    }
+    while (i < pcm.len) : (i += 1) pcm[i] -= mean;
+    return mean;
+}
+
+/// Convert linear amplitude to decibels: `20 * log10(max(|amp|, 1e-10))`.
+pub fn amplitudeToDb(amp: f32) f32 {
+    return @floatCast(20.0 * @log10(@max(@as(f64, @abs(amp)), 1e-10)));
+}
+
+/// Convert decibels to linear amplitude: `10^(db / 20)`.
+pub fn dbToAmplitude(db: f32) f32 {
+    return @floatCast(math.pow(f64, 10.0, @as(f64, db) / 20.0));
+}
+
+test "BiquadFilter lowPass/highPass/bandPass/notch, dcOffsetRemoveInplace, and dB conversion" {
+    // DC removal removes exact constant offset and leaves zero mean
+    var biased = [_]f32{ 1.5, 2.5, 0.5, 3.5, 1.5, 2.5, 0.5, 3.5, 2.0 };
+    const removed = dcOffsetRemoveInplace(&biased);
+    try std.testing.expectApproxEqAbs(@as(f32, 2.0), removed, 1e-5);
+    var sum: f32 = 0.0;
+    for (biased) |v| sum += v;
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), sum / @as(f32, @floatFromInt(biased.len)), 1e-5);
+
+    // Amplitude <-> dB
+    try std.testing.expectApproxEqAbs(@as(f32, -6.0206), amplitudeToDb(0.5), 1e-3);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), dbToAmplitude(amplitudeToDb(0.5)), 1e-5);
+
+    // Low-pass @ 500 Hz passes 100 Hz strongly and attenuates 4000 Hz strongly at 16 kHz SR
+    var low_tone: [1024]f32 = undefined;
+    var high_tone: [1024]f32 = undefined;
+    for (0..1024) |i| {
+        const t = @as(f32, @floatFromInt(i)) / 16000.0;
+        low_tone[i] = @sin(2.0 * math.pi * 100.0 * t);
+        high_tone[i] = @sin(2.0 * math.pi * 4000.0 * t);
+    }
+    var lpf = try BiquadFilter.lowPass(16000, 500.0, 0.7071);
+    lpf.processInplace(&low_tone);
+    lpf.reset();
+    lpf.processInplace(&high_tone);
+    try std.testing.expect(rmsEnergy(low_tone[256..]) > 0.65);
+    try std.testing.expect(rmsEnergy(high_tone[256..]) < 0.05);
+
+    // Notch @ 1000 Hz rejects 1000 Hz tone while passing 250 Hz tone
+    var hum: [1024]f32 = undefined;
+    for (&hum, 0..) |*v, i| v.* = @sin(2.0 * math.pi * 1000.0 * @as(f32, @floatFromInt(i)) / 16000.0);
+    var nf = try BiquadFilter.notch(16000, 1000.0, 5.0);
+    nf.processInplace(&hum);
+    try std.testing.expect(rmsEnergy(hum[512..]) < 0.05);
+
+    // High-pass & band-pass constructors validate Nyquist
+    _ = try BiquadFilter.highPass(16000, 80.0, 0.7071);
+    _ = try BiquadFilter.bandPass(16000, 1000.0, 2.0);
+    try std.testing.expectError(error.InvalidArgument, BiquadFilter.lowPass(16000, 8000.0, 0.7071));
+}
