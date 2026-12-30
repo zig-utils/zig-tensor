@@ -47,9 +47,13 @@ var biquad_buf: [2048]f32 = undefined;
 var rope_cache: tensor.ops.RopeCache = undefined;
 var rope_x: [64 * 8 * 64]f32 = undefined;
 var kv_f16: tensor.kv_cache.SelfKVCacheF16 = undefined;
+var kv_q8: tensor.kv_cache.SelfKVCacheQ8 = undefined;
 var kv_step: [512]f32 = undefined;
 var kv_k_out: [64 * 512]f32 = undefined;
 var kv_v_out: [64 * 512]f32 = undefined;
+var rgb_in: [128 * 128 * 3]u8 = undefined;
+var chw_out: [128 * 128 * 3]f32 = undefined;
+var ctc_lp: [100 * 64]f32 = undefined;
 var bench_alloc: std.mem.Allocator = undefined;
 var sink: f32 = 0.0;
 
@@ -176,6 +180,23 @@ fn benchKvCacheF16() void {
     sink += kv_k_out[0] + kv_v_out[0];
 }
 
+fn benchKvCacheQ8() void {
+    kv_q8.writeStepF32(0, 0, &kv_step, &kv_step);
+    kv_q8.readPrefixF32(0, 64, &kv_k_out, &kv_v_out);
+    sink += kv_k_out[0] + kv_v_out[0];
+}
+
+fn benchRgbToChw() void {
+    tensor.vision.rgbU8ToChwF32(&rgb_in, 128, 128, .{ 0.485, 0.456, 0.406 }, .{ 0.229, 0.224, 0.225 }, &chw_out);
+    sink += chw_out[0];
+}
+
+fn benchCtcGreedy() void {
+    var g = tensor.ctc.ctcGreedyDecode(bench_alloc, &ctc_lp, 100, 64, 0) catch unreachable;
+    defer g.deinit(bench_alloc);
+    sink += g.avg_log_prob;
+}
+
 fn benchMfcc() void {
     const cfg = tensor.spectral.StftConfig{ .n_fft = 256, .hop_length = 64, .win_length = 256 };
     const m = tensor.spectral.mfcc(bench_alloc, &pcm_buf, 16000, cfg, 40, 13, 0.0, 8000.0, .slaney) catch unreachable;
@@ -234,8 +255,16 @@ pub fn main(init: std.process.Init) !void {
 
     kv_f16 = try tensor.kv_cache.SelfKVCacheF16.init(init.gpa, 1, 64, 512);
     defer kv_f16.deinit(init.gpa);
-    for (0..64) |pos| kv_f16.writeStepF32(0, pos, &kv_step, &kv_step);
+    kv_q8 = try tensor.kv_cache.SelfKVCacheQ8.init(init.gpa, 1, 64, 512);
+    defer kv_q8.deinit(init.gpa);
+    for (0..64) |pos| {
+        kv_f16.writeStepF32(0, pos, &kv_step, &kv_step);
+        kv_q8.writeStepF32(0, pos, &kv_step, &kv_step);
+    }
     try kv_f16.advance(64);
+    try kv_q8.advance(64);
+    rng.bytes(&rgb_in);
+    for (&ctc_lp) |*v| v.* = rng.float(f32) * -5.0;
 
     const w_dense = try init.gpa.alloc(f32, 512 * 512);
     defer init.gpa.free(w_dense);
@@ -298,6 +327,9 @@ pub fn main(init: std.process.Init) !void {
     try suite.add("convTranspose2d 16->16 4x4 s2", benchConvTranspose2d);
     try suite.add("ropeCache NeoX 64x8x64", benchRopeCached);
     try suite.add("kvCacheF16 read64x512", benchKvCacheF16);
+    try suite.add("kvCacheQ8 read64x512", benchKvCacheQ8);
+    try suite.add("rgbU8ToChwF32 128x128", benchRgbToChw);
+    try suite.add("ctcGreedy 100x64", benchCtcGreedy);
     try suite.add("biquad highPass 2048", benchBiquadHpf);
     try suite.add("stft+istft n_fft=256", benchStft256);
     try suite.add("stft+istft n_fft=20", benchStftKokoro20);
