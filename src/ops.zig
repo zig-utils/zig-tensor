@@ -1926,3 +1926,228 @@ test "flashAttentionGqaMT, sliding window, embeddingLookup, transpose2D, and ele
     try std.testing.expectEqual(@as(f32, -99.0), cc[4]);
     try std.testing.expectEqual(@as(f32, 10.0), cc[2]);
 }
+
+/// Precomputed Rotary Position Embedding cos/sin lookup table (`[max_seq_len, rotary_dim / 2]`).
+/// Eliminates per-step `pow`/`sin`/`cos` transcendental overhead during autoregressive decoding.
+pub const RopeCache = struct {
+    max_seq_len: usize,
+    rotary_dim: usize,
+    half: usize,
+    cos_table: []f32,
+    sin_table: []f32,
+
+    pub fn init(allocator: std.mem.Allocator, max_seq_len: usize, rotary_dim: usize, theta: f64) !RopeCache {
+        const half = rotary_dim / 2;
+        if (max_seq_len == 0 or half == 0 or theta <= 0.0) return error.InvalidArgument;
+        const total = std.math.mul(usize, max_seq_len, half) catch return error.Overflow;
+        const cos_table = try allocator.alloc(f32, total);
+        errdefer allocator.free(cos_table);
+        const sin_table = try allocator.alloc(f32, total);
+        errdefer allocator.free(sin_table);
+
+        const inv_freq = try allocator.alloc(f64, half);
+        defer allocator.free(inv_freq);
+        const inv_rd = 1.0 / @as(f64, @floatFromInt(rotary_dim));
+        for (0..half) |i| {
+            inv_freq[i] = 1.0 / math.pow(f64, theta, @as(f64, @floatFromInt(2 * i)) * inv_rd);
+        }
+        for (0..max_seq_len) |pos| {
+            const pf: f64 = @floatFromInt(pos);
+            const c_row = cos_table[pos * half .. (pos + 1) * half];
+            const s_row = sin_table[pos * half .. (pos + 1) * half];
+            for (0..half) |i| {
+                const angle = pf * inv_freq[i];
+                c_row[i] = @floatCast(@cos(angle));
+                s_row[i] = @floatCast(@sin(angle));
+            }
+        }
+        return .{
+            .max_seq_len = max_seq_len,
+            .rotary_dim = rotary_dim,
+            .half = half,
+            .cos_table = cos_table,
+            .sin_table = sin_table,
+        };
+    }
+
+    pub fn deinit(self: *RopeCache, allocator: std.mem.Allocator) void {
+        allocator.free(self.cos_table);
+        allocator.free(self.sin_table);
+        self.* = undefined;
+    }
+
+    /// Apply cached interleaved RoPE `(2i, 2i+1)` in-place on `[seq_len, n_heads, head_dim]`.
+    pub fn applyInterleaved(
+        self: *const RopeCache,
+        x: []f32,
+        seq_len: usize,
+        n_heads: usize,
+        head_dim: usize,
+        pos_offset: usize,
+    ) !void {
+        if (seq_len == 0 or n_heads == 0) return;
+        if (self.rotary_dim > head_dim or pos_offset + seq_len > self.max_seq_len) return error.IndexOutOfBounds;
+        const d_model = n_heads * head_dim;
+        const half = self.half;
+        const V4 = @Vector(4, f32);
+        for (0..seq_len) |t| {
+            const pos = pos_offset + t;
+            const c_row = self.cos_table[pos * half .. (pos + 1) * half];
+            const s_row = self.sin_table[pos * half .. (pos + 1) * half];
+            for (0..n_heads) |h| {
+                const base = t * d_model + h * head_dim;
+                var i: usize = 0;
+                while (i + 4 <= half) : (i += 4) {
+                    const p0: V4 = x[base + 2 * i ..][0..4].*;
+                    const p1: V4 = x[base + 2 * i + 4 ..][0..4].*;
+                    const x0 = @shuffle(f32, p0, p1, [4]i32{ 0, 2, -1, -3 });
+                    const x1 = @shuffle(f32, p0, p1, [4]i32{ 1, 3, -2, -4 });
+                    const cv: V4 = c_row[i..][0..4].*;
+                    const sv: V4 = s_row[i..][0..4].*;
+                    const y0 = @mulAdd(V4, x0, cv, -(x1 * sv));
+                    const y1 = @mulAdd(V4, x0, sv, x1 * cv);
+                    x[base + 2 * i ..][0..4].* = @shuffle(f32, y0, y1, [4]i32{ 0, -1, 1, -2 });
+                    x[base + 2 * i + 4 ..][0..4].* = @shuffle(f32, y0, y1, [4]i32{ 2, -3, 3, -4 });
+                }
+                while (i < half) : (i += 1) {
+                    const c = c_row[i];
+                    const s = s_row[i];
+                    const x0 = x[base + 2 * i];
+                    const x1 = x[base + 2 * i + 1];
+                    x[base + 2 * i] = x0 * c - x1 * s;
+                    x[base + 2 * i + 1] = x0 * s + x1 * c;
+                }
+            }
+        }
+    }
+
+    /// Apply cached NeoX split-half RoPE `(i, i + rotary_dim/2)` in-place on `[seq_len, n_heads, head_dim]`.
+    pub fn applyNeoX(
+        self: *const RopeCache,
+        x: []f32,
+        seq_len: usize,
+        n_heads: usize,
+        head_dim: usize,
+        pos_offset: usize,
+    ) !void {
+        if (seq_len == 0 or n_heads == 0) return;
+        if (self.rotary_dim > head_dim or pos_offset + seq_len > self.max_seq_len) return error.IndexOutOfBounds;
+        const d_model = n_heads * head_dim;
+        const half = self.half;
+        for (0..seq_len) |t| {
+            const pos = pos_offset + t;
+            const c_row = self.cos_table[pos * half .. (pos + 1) * half];
+            const s_row = self.sin_table[pos * half .. (pos + 1) * half];
+            for (0..n_heads) |h| {
+                const base = t * d_model + h * head_dim;
+                const lo = x[base .. base + half];
+                const hi = x[base + half .. base + 2 * half];
+                var i: usize = 0;
+                while (i + VecLen <= half) : (i += VecLen) {
+                    const x0: Vec = lo[i..][0..VecLen].*;
+                    const x1: Vec = hi[i..][0..VecLen].*;
+                    const cv: Vec = c_row[i..][0..VecLen].*;
+                    const sv: Vec = s_row[i..][0..VecLen].*;
+                    lo[i..][0..VecLen].* = @mulAdd(Vec, x0, cv, -(x1 * sv));
+                    hi[i..][0..VecLen].* = @mulAdd(Vec, x0, sv, x1 * cv);
+                }
+                while (i < half) : (i += 1) {
+                    const c = c_row[i];
+                    const s = s_row[i];
+                    const x0 = lo[i];
+                    const x1 = hi[i];
+                    lo[i] = x0 * c - x1 * s;
+                    hi[i] = x0 * s + x1 * c;
+                }
+            }
+        }
+    }
+};
+
+/// Bounds-checked row gather from a dense FP32 `[rows, dim]` table into `[indices.len, dim]`.
+pub fn gatherRows(table: []const f32, rows: usize, dim: usize, indices: []const u32, out: []f32) !void {
+    if (table.len < rows * dim or out.len < indices.len * dim) return error.InvalidArgument;
+    for (indices, 0..) |idx, i| {
+        if (idx >= rows) return error.IndexOutOfBounds;
+        @memcpy(out[i * dim .. (i + 1) * dim], table[idx * dim .. (idx + 1) * dim]);
+    }
+}
+
+/// Expand GQA/MQA KV tensor `[seq_len, n_kv_heads, head_dim]` -> `[seq_len, n_kv_heads * n_rep, head_dim]`.
+pub fn repeatKV(kv: []const f32, seq_len: usize, n_kv_heads: usize, head_dim: usize, n_rep: usize, out: []f32) void {
+    if (seq_len == 0 or n_kv_heads == 0 or head_dim == 0 or n_rep == 0) return;
+    if (n_rep == 1) {
+        @memcpy(out[0 .. seq_len * n_kv_heads * head_dim], kv[0 .. seq_len * n_kv_heads * head_dim]);
+        return;
+    }
+    const in_stride = n_kv_heads * head_dim;
+    const out_stride = n_kv_heads * n_rep * head_dim;
+    for (0..seq_len) |t| {
+        for (0..n_kv_heads) |kh| {
+            const src = kv[t * in_stride + kh * head_dim ..][0..head_dim];
+            for (0..n_rep) |rep| {
+                const dst = out[t * out_stride + (kh * n_rep + rep) * head_dim ..][0..head_dim];
+                @memcpy(dst, src);
+            }
+        }
+    }
+}
+
+/// Apply upper-triangular causal attention mask in-place on `[q_len, k_len]` scores:
+/// sets `scores[i, j] = -inf` whenever `j > q_offset + i`.
+pub fn causalMaskInplace(scores: []f32, q_len: usize, k_len: usize, q_offset: usize) void {
+    const ninf = -math.inf(f32);
+    for (0..q_len) |i| {
+        const allow_end = @min(k_len, q_offset + i + 1);
+        if (allow_end < k_len) {
+            @memset(scores[i * k_len + allow_end .. (i + 1) * k_len], ninf);
+        }
+    }
+}
+
+test "RopeCache parity, gatherRows, repeatKV, and causalMaskInplace" {
+    const a = std.testing.allocator;
+    var cache = try RopeCache.init(a, 32, 16, 10000.0);
+    defer cache.deinit(a);
+
+    var prng = std.Random.DefaultPrng.init(991);
+    const rng = prng.random();
+    var x1: [3 * 2 * 16]f32 = undefined;
+    for (&x1) |*v| v.* = rng.float(f32) * 2.0 - 1.0;
+    var x2 = x1;
+    var x3 = x1;
+    var x4 = x1;
+
+    applyRoPE(&x1, 3, 2, 16, 16, 5, 10000.0);
+    try cache.applyInterleaved(&x2, 3, 2, 16, 5);
+    for (x1, x2) |want, got| try std.testing.expectApproxEqAbs(want, got, 1e-6);
+
+    applyRoPENeoX(&x3, 3, 2, 16, 16, 5, 10000.0);
+    try cache.applyNeoX(&x4, 3, 2, 16, 5);
+    for (x3, x4) |want, got| try std.testing.expectApproxEqAbs(want, got, 1e-6);
+    try std.testing.expectError(error.IndexOutOfBounds, cache.applyNeoX(&x4, 3, 2, 16, 30));
+
+    // gatherRows
+    const tbl = [_]f32{ 1, 2, 3, 4, 5, 6 };
+    var g_out: [4]f32 = undefined;
+    try gatherRows(&tbl, 3, 2, &.{ 2, 0 }, &g_out);
+    try std.testing.expectEqualSlices(f32, &.{ 5, 6, 1, 2 }, &g_out);
+    try std.testing.expectError(error.IndexOutOfBounds, gatherRows(&tbl, 3, 2, &.{3}, &g_out));
+
+    // repeatKV: [seq=2, kv=2, hd=2] with n_rep=2 -> [2, 4, 2]
+    const kv = [_]f32{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    var rkv: [16]f32 = undefined;
+    repeatKV(&kv, 2, 2, 2, 2, &rkv);
+    try std.testing.expectEqualSlices(f32, &.{ 1, 2, 1, 2, 3, 4, 3, 4, 5, 6, 5, 6, 7, 8, 7, 8 }, &rkv);
+
+    // causalMaskInplace
+    var sc: [3 * 4]f32 = @splat(1.0);
+    causalMaskInplace(&sc, 3, 4, 1);
+    // row 0 allows j<=1 -> j=2,3 are -inf; row 1 allows j<=2 -> j=3 is -inf; row 2 allows j<=3 -> none masked
+    try std.testing.expectEqual(@as(f32, 1.0), sc[1]);
+    try std.testing.expect(math.isNegativeInf(sc[2]));
+    try std.testing.expect(math.isNegativeInf(sc[3]));
+    try std.testing.expectEqual(@as(f32, 1.0), sc[4 + 2]);
+    try std.testing.expect(math.isNegativeInf(sc[4 + 3]));
+    try std.testing.expectEqual(@as(f32, 1.0), sc[8 + 3]);
+}
