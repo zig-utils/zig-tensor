@@ -146,10 +146,12 @@ pub fn build(b: *std.Build) void {
         .{ .step = "test-ops", .path = "src/ops.zig" },
         .{ .step = "test-spectral", .path = "src/spectral.zig" },
         .{ .step = "test-sampling", .path = "src/sampling.zig" },
+        .{ .step = "test-ctc", .path = "src/ctc.zig" },
         .{ .step = "test-autograd", .path = "src/autograd.zig" },
         .{ .step = "test-tts-ops", .path = "src/tts_ops.zig" },
         .{ .step = "test-conv", .path = "src/conv.zig" },
         .{ .step = "test-conv2d", .path = "src/conv2d.zig" },
+        .{ .step = "test-vision", .path = "src/vision.zig" },
         .{ .step = "test-rnn", .path = "src/rnn.zig" },
         .{ .step = "test-kv", .path = "src/kv_cache.zig" },
     };
