@@ -553,3 +553,120 @@ test "wavenetGatedLayer updates residual and skip accumulators" {
     }
     try std.testing.expect(changed and skip_nonzero);
 }
+
+/// Zero-allocation direct depthwise 1D convolution (`groups == channels`, weight `[channels, kernel]`).
+/// Uses SIMD FMA across output time for stride-1 zero-padded convolutions (Conformer / ConvNeXt-1D / Vocos).
+pub fn depthwiseConv1d(
+    input: []const f32,
+    channels: usize,
+    len_in: usize,
+    weight: []const f32,
+    bias: ?[]const f32,
+    kernel: usize,
+    params: Conv1dParams,
+    out: []f32,
+) !void {
+    if (params.stride == 0 or params.dilation == 0 or kernel == 0) return error.InvalidArgument;
+    const len_out = conv1dOutLen(len_in, kernel, params);
+    if (channels == 0 or len_out == 0) return;
+    std.debug.assert(input.len >= channels * len_in and weight.len >= channels * kernel and out.len >= channels * len_out);
+
+    const len_in_i: isize = @intCast(len_in);
+    const pad_i: isize = @intCast(params.padding);
+    const stride_i: isize = @intCast(params.stride);
+    const dil_i: isize = @intCast(params.dilation);
+
+    for (0..channels) |c| {
+        const src = input[c * len_in .. (c + 1) * len_in];
+        const dst = out[c * len_out .. (c + 1) * len_out];
+        const w_c = weight[c * kernel .. (c + 1) * kernel];
+        const b_val: f32 = if (bias) |b| b[c] else 0.0;
+        @memset(dst, b_val);
+
+        for (0..kernel) |ki| {
+            const w_s = w_c[ki];
+            if (w_s == 0.0) continue;
+            const k_off: isize = @as(isize, @intCast(ki)) * dil_i - pad_i;
+            if (params.stride == 1 and params.pad_mode == .zero) {
+                const ot_start_i = @max(@as(isize, 0), -k_off);
+                const ot_end_i = @min(@as(isize, @intCast(len_out)), len_in_i - k_off);
+                if (ot_start_i >= ot_end_i) continue;
+                const ot_start: usize = @intCast(ot_start_i);
+                const ot_end: usize = @intCast(ot_end_i);
+                const it_start: usize = @intCast(ot_start_i + k_off);
+                const wv: Vec = @splat(w_s);
+                var ot = ot_start;
+                var it = it_start;
+                while (ot + VecLen <= ot_end) : ({
+                    ot += VecLen;
+                    it += VecLen;
+                }) {
+                    const dv: Vec = dst[ot..][0..VecLen].*;
+                    const sv: Vec = src[it..][0..VecLen].*;
+                    dst[ot..][0..VecLen].* = @mulAdd(Vec, wv, sv, dv);
+                }
+                while (ot < ot_end) : ({
+                    ot += 1;
+                    it += 1;
+                }) dst[ot] += w_s * src[it];
+            } else {
+                for (0..len_out) |ot| {
+                    const idx = @as(isize, @intCast(ot)) * stride_i + k_off;
+                    dst[ot] += w_s * samplePadded(src, idx, params.pad_mode);
+                }
+            }
+        }
+    }
+}
+
+/// SIMD Gated Linear Unit on channels-first `[2 * channels, time] -> [channels, time]`
+/// (Conformer / WaveNet): `out[c, t] = input[c, t] * sigmoid(input[channels + c, t])`.
+pub fn glu1d(input: []const f32, channels: usize, time: usize, out: []f32) void {
+    const half = channels * time;
+    if (half == 0) return;
+    std.debug.assert(input.len >= 2 * half and out.len >= half);
+    const a_part = input[0..half];
+    const b_part = input[half .. 2 * half];
+    const lo: Vec = @splat(-80.0);
+    const hi: Vec = @splat(80.0);
+    const one: Vec = @splat(1.0);
+    var i: usize = 0;
+    while (i + VecLen <= half) : (i += VecLen) {
+        const av: Vec = a_part[i..][0..VecLen].*;
+        const bv: Vec = b_part[i..][0..VecLen].*;
+        const sig = one / (one + @exp(-@min(hi, @max(lo, bv))));
+        out[i..][0..VecLen].* = av * sig;
+    }
+    while (i < half) : (i += 1) {
+        const sig = 1.0 / (1.0 + @exp(-math.clamp(b_part[i], -80.0, 80.0)));
+        out[i] = a_part[i] * sig;
+    }
+}
+
+test "depthwiseConv1d matches grouped conv1d and glu1d matches scalar reference" {
+    const a = std.testing.allocator;
+    const C: usize = 4;
+    const T: usize = 19;
+    const K: usize = 5;
+    var in: [C * T]f32 = undefined;
+    var w: [C * K]f32 = undefined;
+    const bias = [_]f32{ 0.1, -0.2, 0.3, -0.4 };
+    for (&in, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast(i % 13)) - 6)) * 0.25;
+    for (&w, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast(i % 7)) - 3)) * 0.2;
+
+    var wm = try WeightMatrix.fromF32(a, C, K, &w);
+    defer wm.deinit(a);
+    var ref: [C * T]f32 = undefined;
+    var dw: [C * T]f32 = undefined;
+    try conv1d(a, &in, C, T, &wm, &bias, K, .{ .padding = 2, .groups = C }, &ref, 1);
+    try depthwiseConv1d(&in, C, T, &w, &bias, K, .{ .padding = 2 }, &dw);
+    for (ref, dw) |r, d| try std.testing.expectApproxEqAbs(r, d, 1e-5);
+
+    // GLU1d on [2*2, 5] -> [2, 5]
+    const glu_in = [_]f32{ 2, -1, 0, 4, 1, 3, -2, 5, 0, -4, 0, 0, 10, -10, 1, 0, 2, -2, 0, 0 };
+    var glu_out: [10]f32 = undefined;
+    glu1d(&glu_in, 2, 5, &glu_out);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), glu_out[0], 1e-5); // 2 * sig(0) = 1.0
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), glu_out[3], 1e-3); // 4 * sig(-10) ~= 0
+    try std.testing.expectApproxEqAbs(@as(f32, 1.5), glu_out[5], 1e-5); // 3 * sig(0) = 1.5
+}
