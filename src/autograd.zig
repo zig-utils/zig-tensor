@@ -133,6 +133,95 @@ pub fn stepDecayLr(step_idx: usize, step_size: usize, gamma: f32, base_lr: f32) 
     return @floatCast(@as(f64, base_lr) * math.pow(f64, @as(f64, gamma), drops));
 }
 
+/// Linear warmup followed by linear decay to `min_lr` (HuggingFace default schedule).
+pub fn linearWarmupDecayLr(step_idx: usize, warmup_steps: usize, total_steps: usize, max_lr: f32, min_lr: f32) f32 {
+    if (total_steps == 0) return max_lr;
+    if (warmup_steps > 0 and step_idx < warmup_steps) {
+        return max_lr * (@as(f32, @floatFromInt(step_idx + 1)) / @as(f32, @floatFromInt(warmup_steps)));
+    }
+    if (step_idx >= total_steps) return min_lr;
+    const decay_steps = total_steps - @min(warmup_steps, total_steps);
+    if (decay_steps == 0) return min_lr;
+    const progress: f64 = @as(f64, @floatFromInt(step_idx - warmup_steps)) / @as(f64, @floatFromInt(decay_steps));
+    return @floatCast(@as(f64, max_lr) + (@as(f64, min_lr) - @as(f64, max_lr)) * progress);
+}
+
+pub const RmsPropConfig = struct {
+    lr: f32 = 1e-2,
+    alpha: f32 = 0.99,
+    eps: f32 = 1e-8,
+    momentum: f32 = 0.0,
+    weight_decay: f32 = 0.0,
+    grad_clip: f32 = 0.0,
+};
+
+pub const RmsProp = struct {
+    sq_avg: []f32,
+    buf: []f32,
+    cfg: RmsPropConfig,
+
+    pub fn init(allocator: std.mem.Allocator, num_params: usize, cfg: RmsPropConfig) !RmsProp {
+        const sq_avg = try allocator.alloc(f32, num_params);
+        errdefer allocator.free(sq_avg);
+        const buf = try allocator.alloc(f32, num_params);
+        @memset(sq_avg, 0.0);
+        @memset(buf, 0.0);
+        return .{ .sq_avg = sq_avg, .buf = buf, .cfg = cfg };
+    }
+
+    pub fn deinit(self: *RmsProp, allocator: std.mem.Allocator) void {
+        allocator.free(self.sq_avg);
+        allocator.free(self.buf);
+        self.* = undefined;
+    }
+
+    pub fn reset(self: *RmsProp) void {
+        @memset(self.sq_avg, 0.0);
+        @memset(self.buf, 0.0);
+    }
+
+    pub fn step(self: *RmsProp, params: []f32, grads: []f32) void {
+        std.debug.assert(params.len == self.sq_avg.len and grads.len == params.len);
+        if (self.cfg.grad_clip > 0.0) clipGradNorm(grads, self.cfg.grad_clip);
+        const a = self.cfg.alpha;
+        const lr = self.cfg.lr;
+        const eps = self.cfg.eps;
+        const mom = self.cfg.momentum;
+        const wd = self.cfg.weight_decay;
+        for (0..params.len) |i| {
+            const g_raw = grads[i];
+            if (!math.isFinite(g_raw)) continue;
+            const g = g_raw + wd * params[i];
+            self.sq_avg[i] = a * self.sq_avg[i] + (1.0 - a) * g * g;
+            const avg = @sqrt(self.sq_avg[i]) + eps;
+            if (mom > 0.0) {
+                self.buf[i] = mom * self.buf[i] + g / avg;
+                params[i] -= lr * self.buf[i];
+            } else {
+                params[i] -= lr * (g / avg);
+            }
+        }
+    }
+};
+
+/// Compute the L2 norm of `grads` without mutating it (SIMD `f64` reduction).
+pub fn gradNorm(grads: []const f32) f32 {
+    if (grads.len == 0) return 0.0;
+    var sq_v: @Vector(4, f64) = @splat(0.0);
+    var i: usize = 0;
+    while (i + 4 <= grads.len) : (i += 4) {
+        const gv: @Vector(4, f32) = grads[i..][0..4].*;
+        const gd: @Vector(4, f64) = gv;
+        sq_v = @mulAdd(@Vector(4, f64), gd, gd, sq_v);
+    }
+    var sq: f64 = @reduce(.Add, sq_v);
+    while (i < grads.len) : (i += 1) {
+        const gd: f64 = grads[i];
+        sq += gd * gd;
+    }
+    return @floatCast(@sqrt(sq));
+}
+
 pub fn zeroGrad(grads: []f32) void {
     @memset(grads, 0.0);
 }
@@ -489,4 +578,92 @@ test "bceWithLogits, klDivergence, stepDecayLr, and SIMD grad utilities" {
     try std.testing.expectApproxEqAbs(@as(f32, 6.0), g1[8], 1e-6); // 9*0.5 + 1 + 0.25*2 = 6.0
     zeroGrad(&g1);
     for (g1) |v| try std.testing.expectEqual(@as(f32, 0.0), v);
+}
+
+/// Binary Focal Loss with logits (Lin et al. 2017 — DBNet OCR / imbalanced VAD) and exact gradient.
+/// Pass `alpha < 0.0` to disable class balancing (uses `alpha_t = 1.0`).
+pub fn focalLossAndGrad(
+    logits: []const f32,
+    targets: []const f32,
+    alpha: f32,
+    gamma: f32,
+    grad_out: []f32,
+) f32 {
+    std.debug.assert(logits.len == targets.len and grad_out.len == logits.len);
+    if (logits.len == 0) return 0.0;
+    const inv_n: f64 = 1.0 / @as(f64, @floatFromInt(logits.len));
+    const g_f: f64 = gamma;
+    const a_f: f64 = alpha;
+    var loss: f64 = 0.0;
+    for (logits, targets, grad_out) |x_f32, t_f32, *go| {
+        const x: f64 = x_f32;
+        const t: f64 = t_f32;
+        const max_x = @max(x, 0.0);
+        const bce = max_x - x * t + math.log1p(@exp(-@abs(x)));
+        const p: f64 = if (x >= 0.0)
+            1.0 / (1.0 + @exp(-x))
+        else blk: {
+            const ex = @exp(x);
+            break :blk ex / (1.0 + ex);
+        };
+        const p_t = t * p + (1.0 - t) * (1.0 - p);
+        const one_m_pt = @max(0.0, 1.0 - p_t);
+        const alpha_t: f64 = if (a_f >= 0.0) (t * a_f + (1.0 - t) * (1.0 - a_f)) else 1.0;
+
+        const mod: f64 = if (g_f == 0.0) 1.0 else math.pow(f64, one_m_pt, g_f);
+        loss += alpha_t * mod * bce;
+
+        const d_bce = p - t;
+        var d_loss = mod * d_bce;
+        if (g_f != 0.0 and one_m_pt > 0.0) {
+            const d_mod = g_f * math.pow(f64, one_m_pt, g_f - 1.0) * (-(2.0 * t - 1.0) * p * (1.0 - p));
+            d_loss += d_mod * bce;
+        }
+        go.* = @floatCast(alpha_t * d_loss * inv_n);
+    }
+    return @floatCast(loss * inv_n);
+}
+
+test "RmsProp, focalLossAndGrad finite difference, gradNorm, and linearWarmupDecayLr" {
+    const a = std.testing.allocator;
+
+    // Focal loss gradient matches central finite differences
+    const logits = [_]f32{ -1.5, -0.3, 0.2, 1.4 };
+    const targets = [_]f32{ 0.0, 1.0, 0.0, 1.0 };
+    var fg: [4]f32 = undefined;
+    const fl = focalLossAndGrad(&logits, &targets, 0.25, 2.0, &fg);
+    try std.testing.expect(fl > 0.0 and math.isFinite(fl));
+    const eps: f32 = 1e-3;
+    for (0..4) |idx| {
+        var lp = logits;
+        var lm = logits;
+        lp[idx] += eps;
+        lm[idx] -= eps;
+        var tmp: [4]f32 = undefined;
+        const fp = focalLossAndGrad(&lp, &targets, 0.25, 2.0, &tmp);
+        const fm = focalLossAndGrad(&lm, &targets, 0.25, 2.0, &tmp);
+        try std.testing.expectApproxEqAbs((fp - fm) / (2.0 * eps), fg[idx], 5e-3);
+    }
+
+    // gradNorm (non-mutating) and linearWarmupDecayLr
+    const gv = [_]f32{ 3.0, 4.0, 0.0, 0.0, 0.0 };
+    try std.testing.expectApproxEqAbs(@as(f32, 5.0), gradNorm(&gv), 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.05), linearWarmupDecayLr(0, 2, 10, 0.1, 0.02), 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.1), linearWarmupDecayLr(2, 2, 10, 0.1, 0.02), 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.06), linearWarmupDecayLr(6, 2, 10, 0.1, 0.02), 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.02), linearWarmupDecayLr(10, 2, 10, 0.1, 0.02), 1e-6);
+
+    // RmsProp convergence on quadratic target
+    var p = [_]f32{ 4.0, -3.0 };
+    const t = [_]f32{ 1.0, 2.0 };
+    var g: [2]f32 = undefined;
+    var opt = try RmsProp.init(a, 2, .{ .lr = 0.1, .momentum = 0.5 });
+    defer opt.deinit(a);
+    for (0..120) |_| {
+        _ = mseLossAndGrad(&p, &t, &g);
+        opt.step(&p, &g);
+    }
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), p[0], 1e-2);
+    try std.testing.expectApproxEqAbs(@as(f32, 2.0), p[1], 1e-2);
+    opt.reset();
 }
