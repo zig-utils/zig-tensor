@@ -1,4 +1,4 @@
-//! Deterministic fuzzing for `zig-tensor` parsers (`safetensors`, `gguf`, `npy`), quantizers,
+//! Deterministic fuzzing for `zig-tensor` parsers (`safetensors`, `gguf`, `npy`, `wav`), quantizers,
 //! neural activations, KV-caches, autograd losses, sampling, and spectral DSP primitives.
 const std = @import("std");
 const tensor = @import("tensor");
@@ -18,20 +18,25 @@ pub fn main(init: std.process.Init) !void {
         random.bytes(buf[0..len]);
 
         // Bias iterations with valid magic prefixes to reach deeper parser paths.
-        if (len >= 8 and (iter & 3) == 1) {
+        if (len >= 8 and (iter % 5) == 1) {
             @memcpy(buf[0..4], "GGUF");
             std.mem.writeInt(u32, buf[4..8], 3, .little);
-        } else if (len >= 16 and (iter & 3) == 2) {
+        } else if (len >= 16 and (iter % 5) == 2) {
             const hlen = @min(len - 8, 64);
             std.mem.writeInt(u64, buf[0..8], hlen, .little);
             buf[8] = '{';
-        } else if (len >= 16 and (iter & 3) == 3) {
+        } else if (len >= 16 and (iter % 5) == 3) {
             @memcpy(buf[0..6], "\x93NUMPY");
             buf[6] = 1;
             buf[7] = 0;
             const hlen: u16 = @intCast(@min(len - 10, 64));
             std.mem.writeInt(u16, buf[8..10], hlen, .little);
             buf[10] = '{';
+        } else if (len >= 24 and (iter % 5) == 4) {
+            @memcpy(buf[0..4], "RIFF");
+            std.mem.writeInt(u32, buf[4..8], @intCast(len - 8), .little);
+            @memcpy(buf[8..12], "WAVE");
+            @memcpy(buf[12..16], "fmt ");
         }
 
         if (tensor.formats.gguf.parse(init.gpa, buf[0..len])) |parsed_val| {
@@ -70,6 +75,14 @@ pub fn main(init: std.process.Init) !void {
             if (p.numel() <= 4096) {
                 if (p.readF32Alloc(init.gpa)) |vals| {
                     init.gpa.free(vals);
+                } else |_| {}
+            }
+        } else |_| {}
+
+        if (tensor.formats.wav.parse(buf[0..len])) |w| {
+            if (w.num_frames <= 4096) {
+                if (w.readMonoF32Alloc(init.gpa)) |pcm| {
+                    init.gpa.free(pcm);
                 } else |_| {}
             }
         } else |_| {}
@@ -132,6 +145,8 @@ pub fn main(init: std.process.Init) !void {
             for (0..n) |i| targets[i] = if (vals[i] > 0.0) 1.0 else 0.0;
             const bce = tensor.autograd.bceWithLogitsLossAndGrad(vals[0..n], targets[0..n], bce_g[0..n]);
             if (!std.math.isFinite(bce) or bce < 0.0) return error.InvalidBce;
+            const fl = tensor.autograd.focalLossAndGrad(vals[0..n], targets[0..n], 0.25, 2.0, bce_g[0..n]);
+            if (!std.math.isFinite(fl) or fl < 0.0) return error.InvalidFocal;
             const flat = tensor.spectral.spectralFlatness(vals[0..n]);
             if (!std.math.isFinite(flat) or flat < 0.0 or flat > 1.0) return error.InvalidFlatness;
             const cent = tensor.spectral.spectralCentroid(vals[0..n], 16000, 128);
@@ -141,6 +156,9 @@ pub fn main(init: std.process.Init) !void {
             if (!std.math.isFinite(rms) or !std.math.isFinite(zcr)) return error.InvalidDspMetric;
             _ = tensor.spectral.trimSilence(vals[0..n], -30.0, 8);
             var faded = vals;
+            _ = tensor.spectral.dcOffsetRemoveInplace(faded[0..n]);
+            var hpf = try tensor.spectral.BiquadFilter.highPass(16000, 80.0, 0.7071);
+            hpf.processInplace(faded[0..n]);
             tensor.spectral.fadeInOutInplace(faded[0..n], @min(n, 4), @min(n, 4));
             for (faded[0..n]) |v| if (!std.math.isFinite(v)) return error.NonFiniteFade;
             var samp = vals;
@@ -154,6 +172,15 @@ pub fn main(init: std.process.Init) !void {
                 .frequency_penalty = 0.1,
             }, &.{0}, random);
             if (tok >= n) return error.InvalidSampledToken;
+            var mstate = tensor.sampling.MirostatV2State.init(3.0, 0.1);
+            var msamp = vals;
+            const mtok = try tensor.sampling.sampleMirostatV2(init.gpa, msamp[0..n], &mstate, 0.9, random);
+            if (mtok >= n or !std.math.isFinite(mstate.mu)) return error.InvalidMirostat;
+            if (n >= 4) {
+                var durs: [4]u32 = undefined;
+                try tensor.tts_ops.monotonicAlignmentSearch(init.gpa, vals[0..n], 2, n / 2, durs[0..2]);
+                if (durs[0] + durs[1] != n / 2) return error.InvalidMas;
+            }
             tensor.spectral.preEmphasisInplace(vals[0..n], 0.97);
             tensor.spectral.deEmphasisInplace(vals[0..n], 0.97);
             for (vals[0..n]) |v| if (!std.math.isFinite(v)) return error.NonFiniteEmphasis;
