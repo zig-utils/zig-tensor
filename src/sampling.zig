@@ -409,3 +409,120 @@ test "banTokens and MirostatV2 adaptive sampling" {
     state.reset();
     try std.testing.expectApproxEqAbs(init_mu, state.mu, 1e-6);
 }
+
+/// Zero-allocation HuggingFace/Whisper no-repeat n-gram blocker:
+/// sets `logits[tok] = -inf` for any token `tok` that would form an n-gram of length `ngram_size`
+/// already present in `history`.
+pub fn applyNoRepeatNgram(logits: []f32, history: []const u32, ngram_size: usize) void {
+    if (ngram_size == 0 or history.len == 0 or logits.len == 0) return;
+    if (ngram_size == 1) {
+        banTokens(logits, history);
+        return;
+    }
+    const prefix_len = ngram_size - 1;
+    if (history.len < prefix_len) return;
+    const suffix = history[history.len - prefix_len ..];
+    const ninf = -math.inf(f32);
+    var i: usize = 0;
+    while (i + prefix_len < history.len) : (i += 1) {
+        if (std.mem.eql(u32, history[i .. i + prefix_len], suffix)) {
+            const next_tok = history[i + prefix_len];
+            if (next_tok < logits.len) logits[next_tok] = ninf;
+        }
+    }
+}
+
+/// Google NMT / Whisper length normalization factor: `((5 + seq_len) / 6)^alpha`.
+pub fn lengthPenalty(seq_len: usize, alpha: f32) f32 {
+    if (alpha == 0.0) return 1.0;
+    return @floatCast(math.pow(f64, (5.0 + @as(f64, @floatFromInt(seq_len))) / 6.0, @as(f64, alpha)));
+}
+
+pub const BeamCandidate = struct {
+    beam_idx: usize,
+    token_id: u32,
+    score: f32,
+
+    fn greaterThan(_: void, a: BeamCandidate, b: BeamCandidate) bool {
+        return a.score > b.score;
+    }
+};
+
+/// Expand `beam_scores.len` active beams across their per-beam vocabulary log-probabilities
+/// `beam_log_probs[b]` and write the globally highest `min(beam_width, out.len)` candidates
+/// (sorted descending by total score) into `out`.
+pub fn beamTopK(
+    allocator: std.mem.Allocator,
+    beam_scores: []const f32,
+    beam_log_probs: []const []const f32,
+    beam_width: usize,
+    out: []BeamCandidate,
+) !usize {
+    const k = @min(beam_width, out.len);
+    if (k == 0 or beam_scores.len == 0 or beam_log_probs.len != beam_scores.len) return 0;
+
+    // Keep top-k per beam first in O(B * V * log k) / linear insertion, then merge B*k candidates.
+    var pool: std.ArrayList(BeamCandidate) = .empty;
+    defer pool.deinit(allocator);
+    const local_buf = try allocator.alloc(BeamCandidate, k);
+    defer allocator.free(local_buf);
+
+    for (beam_scores, beam_log_probs, 0..) |base_score, lps, b_idx| {
+        if (!math.isFinite(base_score)) continue;
+        var local_n: usize = 0;
+        for (lps, 0..) |lp, tok| {
+            if (math.isNan(lp) or math.isNegativeInf(lp)) continue;
+            const total = base_score + lp;
+            if (local_n < k) {
+                var pos = local_n;
+                while (pos > 0 and total > local_buf[pos - 1].score) : (pos -= 1) {
+                    local_buf[pos] = local_buf[pos - 1];
+                }
+                local_buf[pos] = .{ .beam_idx = b_idx, .token_id = @intCast(tok), .score = total };
+                local_n += 1;
+            } else if (total > local_buf[k - 1].score) {
+                var pos = k - 1;
+                while (pos > 0 and total > local_buf[pos - 1].score) : (pos -= 1) {
+                    local_buf[pos] = local_buf[pos - 1];
+                }
+                local_buf[pos] = .{ .beam_idx = b_idx, .token_id = @intCast(tok), .score = total };
+            }
+        }
+        try pool.appendSlice(allocator, local_buf[0..local_n]);
+    }
+
+    std.mem.sort(BeamCandidate, pool.items, {}, BeamCandidate.greaterThan);
+    const take = @min(k, pool.items.len);
+    @memcpy(out[0..take], pool.items[0..take]);
+    return take;
+}
+
+test "applyNoRepeatNgram, lengthPenalty, and beamTopK" {
+    const a = std.testing.allocator;
+
+    // History [1, 2, 3, 1, 2] with ngram_size=3 -> suffix [1, 2] previously followed by 3 -> ban 3!
+    var logits = [_]f32{ 1.0, 2.0, 3.0, 10.0, 4.0 };
+    applyNoRepeatNgram(&logits, &.{ 1, 2, 3, 1, 2 }, 3);
+    try std.testing.expect(math.isNegativeInf(logits[3]));
+    try std.testing.expectEqual(@as(usize, 4), argmax(&logits));
+
+    // lengthPenalty
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), lengthPenalty(1, 0.6), 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 2.0), lengthPenalty(7, 1.0), 1e-5);
+
+    // Beam search expansion over 2 beams x 4 vocab tokens
+    const b0 = [_]f32{ -0.2, -1.5, -2.0, -3.0 };
+    const b1 = [_]f32{ -0.1, -0.3, -4.0, -5.0 };
+    const scores = [_]f32{ -1.0, -0.5 };
+    const lps = [_][]const f32{ &b0, &b1 };
+    var top: [3]BeamCandidate = undefined;
+    const got = try beamTopK(a, &scores, &lps, 3, &top);
+    try std.testing.expectEqual(@as(usize, 3), got);
+    // Expected order: (beam 1, tok 0, -0.6), (beam 1, tok 1, -0.8), (beam 0, tok 0, -1.2)
+    try std.testing.expectEqual(@as(usize, 1), top[0].beam_idx);
+    try std.testing.expectEqual(@as(u32, 0), top[0].token_id);
+    try std.testing.expectApproxEqAbs(@as(f32, -0.6), top[0].score, 1e-5);
+    try std.testing.expectEqual(@as(u32, 1), top[1].token_id);
+    try std.testing.expectEqual(@as(usize, 0), top[2].beam_idx);
+    try std.testing.expectEqual(@as(u32, 0), top[2].token_id);
+}
