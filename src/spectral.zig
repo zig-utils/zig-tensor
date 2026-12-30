@@ -1508,3 +1508,142 @@ test "BiquadFilter lowPass/highPass/bandPass/notch, dcOffsetRemoveInplace, and d
     _ = try BiquadFilter.bandPass(16000, 1000.0, 2.0);
     try std.testing.expectError(error.InvalidArgument, BiquadFilter.lowPass(16000, 8000.0, 0.7071));
 }
+
+/// Apply gain in decibels in-place (SIMD): `pcm[i] *= 10^(gain_db / 20)`.
+pub fn applyGainDbInplace(pcm: []f32, gain_db: f32) void {
+    if (pcm.len == 0 or gain_db == 0.0) return;
+    const g = dbToAmplitude(gain_db);
+    const gv: Vec = @splat(g);
+    var i: usize = 0;
+    while (i + VecLen <= pcm.len) : (i += VecLen) {
+        const xv: Vec = pcm[i..][0..VecLen].*;
+        pcm[i..][0..VecLen].* = xv * gv;
+    }
+    while (i < pcm.len) : (i += 1) pcm[i] *= g;
+}
+
+/// Mix `src` into `dst` in-place with linear gain (SIMD FMA): `dst[i] += gain * src[i]`.
+pub fn mixAudioInplace(dst: []f32, src: []const f32, gain: f32) void {
+    const n = @min(dst.len, src.len);
+    if (n == 0 or gain == 0.0) return;
+    const gv: Vec = @splat(gain);
+    var i: usize = 0;
+    while (i + VecLen <= n) : (i += VecLen) {
+        const dv: Vec = dst[i..][0..VecLen].*;
+        const sv: Vec = src[i..][0..VecLen].*;
+        dst[i..][0..VecLen].* = @mulAdd(Vec, gv, sv, dv);
+    }
+    while (i < n) : (i += 1) dst[i] += gain * src[i];
+}
+
+/// Stitch two PCM chunks with a raised-cosine (Hann) crossfade of `min(fade_samples, a.len, b.len)`
+/// samples to prevent clicks/pops across streaming TTS chunk boundaries.
+pub fn crossfadeAppend(
+    allocator: std.mem.Allocator,
+    a: []const f32,
+    b: []const f32,
+    fade_samples: usize,
+) ![]f32 {
+    const fade = @min(fade_samples, @min(a.len, b.len));
+    const total = a.len + b.len - fade;
+    const out = try allocator.alloc(f32, total);
+    if (total == 0) return out;
+
+    const a_prefix = a.len - fade;
+    if (a_prefix > 0) @memcpy(out[0..a_prefix], a[0..a_prefix]);
+    if (fade > 0) {
+        const denom: f64 = @floatFromInt(fade + 1);
+        for (0..fade) |i| {
+            const wb: f32 = @floatCast(0.5 * (1.0 - @cos(math.pi * @as(f64, @floatFromInt(i + 1)) / denom)));
+            const wa: f32 = 1.0 - wb;
+            out[a_prefix + i] = a[a_prefix + i] * wa + b[i] * wb;
+        }
+    }
+    const b_suffix = b.len - fade;
+    if (b_suffix > 0) @memcpy(out[a_prefix + fade ..], b[fade..]);
+    return out;
+}
+
+/// Build a dense triangular Slaney/HTK Mel filterbank matrix `[n_mels, n_fft / 2 + 1]`.
+pub fn melFilterbank(
+    allocator: std.mem.Allocator,
+    sample_rate: u32,
+    n_fft: usize,
+    n_mels: usize,
+    fmin: f32,
+    fmax_opt: ?f32,
+    scale: MelScale,
+) ![]f32 {
+    if (sample_rate == 0 or n_fft < 2 or n_mels == 0) return error.InvalidArgument;
+    const n_bins = n_fft / 2 + 1;
+    const fmax = fmax_opt orelse (@as(f32, @floatFromInt(sample_rate)) * 0.5);
+    if (fmax <= fmin) return error.InvalidArgument;
+
+    const fb = try allocator.alloc(f32, n_mels * n_bins);
+    @memset(fb, 0.0);
+
+    const mel_min = hzToMel(fmin, scale);
+    const mel_max = hzToMel(fmax, scale);
+    const edges = try allocator.alloc(f64, n_mels + 2);
+    defer allocator.free(edges);
+    for (0..n_mels + 2) |m| {
+        const frac = @as(f64, @floatFromInt(m)) / @as(f64, @floatFromInt(n_mels + 1));
+        edges[m] = melToHz(mel_min + frac * (mel_max - mel_min), scale);
+    }
+    const bin_hz = @as(f64, @floatFromInt(sample_rate)) / @as(f64, @floatFromInt(n_fft));
+    for (0..n_mels) |m| {
+        const left = edges[m];
+        const center = edges[m + 1];
+        const right = edges[m + 2];
+        const enorm: f64 = if (scale == .slaney and right > left) 2.0 / (right - left) else 1.0;
+        const row = fb[m * n_bins .. (m + 1) * n_bins];
+        for (0..n_bins) |b| {
+            const hz = @as(f64, @floatFromInt(b)) * bin_hz;
+            if (hz > left and hz < center and center > left) {
+                row[b] = @floatCast(((hz - left) / (center - left)) * enorm);
+            } else if (hz >= center and hz < right and right > center) {
+                row[b] = @floatCast(((right - hz) / (right - center)) * enorm);
+            }
+        }
+    }
+    return fb;
+}
+
+test "applyGainDbInplace, mixAudioInplace, crossfadeAppend, and melFilterbank" {
+    const a = std.testing.allocator;
+
+    var buf = [_]f32{ 1.0, -1.0, 0.5, -0.5, 0.25 };
+    applyGainDbInplace(&buf, 6.0206); // ~2x amplitude
+    try std.testing.expectApproxEqAbs(@as(f32, 2.0), buf[0], 1e-2);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), buf[4], 1e-2);
+
+    mixAudioInplace(&buf, &.{ 1, 1, 1, 1, 1 }, 0.5);
+    try std.testing.expectApproxEqAbs(@as(f32, 2.5), buf[0], 1e-2);
+
+    // Crossfading two constant 1.0 chunks stays 1.0 everywhere with exact length a + b - fade!
+    const c1 = [_]f32{ 1, 1, 1, 1, 1, 1 };
+    const c2 = [_]f32{ 1, 1, 1, 1, 1, 1 };
+    const stitched = try crossfadeAppend(a, &c1, &c2, 4);
+    defer a.free(stitched);
+    try std.testing.expectEqual(@as(usize, 8), stitched.len);
+    for (stitched) |v| try std.testing.expectApproxEqAbs(@as(f32, 1.0), v, 1e-5);
+
+    // Crossfading 0.0 -> 1.0 ramps monotonically across fade region
+    const z1 = [_]f32{ 0, 0, 0, 0 };
+    const o2 = [_]f32{ 1, 1, 1, 1 };
+    const ramp = try crossfadeAppend(a, &z1, &o2, 4);
+    defer a.free(ramp);
+    try std.testing.expectEqual(@as(usize, 4), ramp.len);
+    try std.testing.expect(ramp[0] > 0.0 and ramp[0] < ramp[1] and ramp[1] < ramp[2] and ramp[2] < ramp[3] and ramp[3] < 1.0);
+
+    // Mel filterbank [40, 129] has non-negative finite weights and nonzero rows
+    const fb = try melFilterbank(a, 16000, 256, 40, 0.0, 8000.0, .slaney);
+    defer a.free(fb);
+    try std.testing.expectEqual(@as(usize, 40 * 129), fb.len);
+    var total_w: f32 = 0.0;
+    for (fb) |w| {
+        try std.testing.expect(w >= 0.0 and math.isFinite(w));
+        total_w += w;
+    }
+    try std.testing.expect(total_w > 0.1);
+}
