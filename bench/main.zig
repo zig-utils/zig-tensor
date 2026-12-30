@@ -37,8 +37,12 @@ var conv2d_w: tensor.WeightMatrix = .{};
 var convt2d_in: [16 * 16 * 16]f32 = undefined;
 var convt2d_out: [16 * 32 * 32]f32 = undefined;
 var convt2d_w: tensor.WeightMatrix = .{};
+var dw2d_w: [32 * 9]f32 = undefined;
 
 var pcm_buf: [2048]f32 = undefined;
+var biquad_buf: [2048]f32 = undefined;
+var rope_cache: tensor.ops.RopeCache = undefined;
+var rope_x: [64 * 8 * 64]f32 = undefined;
 var kv_f16: tensor.kv_cache.SelfKVCacheF16 = undefined;
 var kv_step: [512]f32 = undefined;
 var kv_k_out: [64 * 512]f32 = undefined;
@@ -131,6 +135,23 @@ fn benchConvTranspose2d() void {
     sink += convt2d_out[0];
 }
 
+fn benchDepthwiseConv2d() void {
+    tensor.conv2d.depthwiseConv2d(&conv2d_in, 32, 32, 32, &dw2d_w, null, 3, 3, 1, 1, 1, 1, 1, 1, &conv2d_out) catch unreachable;
+    sink += conv2d_out[0];
+}
+
+fn benchRopeCached() void {
+    rope_cache.applyNeoX(&rope_x, 64, 8, 64, 0) catch unreachable;
+    sink += rope_x[0];
+}
+
+fn benchBiquadHpf() void {
+    @memcpy(&biquad_buf, &pcm_buf);
+    var f = tensor.spectral.BiquadFilter.highPass(16000, 80.0, 0.7071) catch unreachable;
+    f.processInplace(&biquad_buf);
+    sink += biquad_buf[0];
+}
+
 fn benchKvCacheF16() void {
     kv_f16.writeStepF32(0, 0, &kv_step, &kv_step);
     kv_f16.readPrefixF32(0, 64, &kv_k_out, &kv_v_out);
@@ -184,8 +205,13 @@ pub fn main(init: std.process.Init) !void {
     for (&conv_in) |*v| v.* = rng.float(f32) - 0.5;
     for (&conv2d_in) |*v| v.* = rng.float(f32) - 0.5;
     for (&convt2d_in) |*v| v.* = rng.float(f32) - 0.5;
+    for (&dw2d_w) |*v| v.* = rng.float(f32) - 0.5;
+    for (&rope_x) |*v| v.* = rng.float(f32) - 0.5;
     for (&kv_step) |*v| v.* = rng.float(f32) - 0.5;
     for (&pcm_buf, 0..) |*v, i| v.* = @sin(2.0 * std.math.pi * 440.0 * @as(f32, @floatFromInt(i)) / 24000.0);
+
+    rope_cache = try tensor.ops.RopeCache.init(init.gpa, 256, 64, 10000.0);
+    defer rope_cache.deinit(init.gpa);
 
     kv_f16 = try tensor.kv_cache.SelfKVCacheF16.init(init.gpa, 1, 64, 512);
     defer kv_f16.deinit(init.gpa);
@@ -242,8 +268,11 @@ pub fn main(init: std.process.Init) !void {
     try suite.add("softmaxInplace 32000", benchSoftmax);
     try suite.add("conv1d 64->64 k=3 T=256", benchConv1d);
     try suite.add("conv2d 32->32 3x3 32x32", benchConv2d);
+    try suite.add("depthwiseConv2d 32c 3x3 32x32", benchDepthwiseConv2d);
     try suite.add("convTranspose2d 16->16 4x4 s2", benchConvTranspose2d);
+    try suite.add("ropeCache NeoX 64x8x64", benchRopeCached);
     try suite.add("kvCacheF16 read64x512", benchKvCacheF16);
+    try suite.add("biquad highPass 2048", benchBiquadHpf);
     try suite.add("stft+istft n_fft=256", benchStft256);
     try suite.add("stft+istft n_fft=20", benchStftKokoro20);
     try suite.add("mfcc 13x40", benchMfcc);
