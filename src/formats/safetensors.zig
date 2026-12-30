@@ -45,34 +45,58 @@ pub const ParsedSafetensors = struct {
         return self.entries.get(name);
     }
 
+    pub fn hasTensor(self: *const ParsedSafetensors, name: []const u8) bool {
+        return self.entries.contains(name);
+    }
+
+    pub fn tensorCount(self: *const ParsedSafetensors) usize {
+        return self.entries.count();
+    }
+
+    pub fn totalParams(self: *const ParsedSafetensors) u64 {
+        var total: u64 = 0;
+        var it = self.entries.valueIterator();
+        while (it.next()) |e| total += e.numel();
+        return total;
+    }
+
     pub fn rawSlice(self: *const ParsedSafetensors, entry: TensorEntry) []const u8 {
         return self.bytes[self.data_base + entry.data_start .. self.data_base + entry.data_end];
     }
 
-    /// Read any F32/F16/BF16 tensor as an owned FP32 slice (SIMD-accelerated).
-    pub fn readF32Alloc(self: *const ParsedSafetensors, allocator: std.mem.Allocator, name: []const u8) ![]f32 {
+    /// Zero-allocation decode of any F32/F16/BF16 tensor directly into caller-provided `dst`.
+    /// Returns the number of elements written.
+    pub fn readIntoF32(self: *const ParsedSafetensors, name: []const u8, dst: []f32) !usize {
         const entry = self.entries.get(name) orelse return error.TensorNotFound;
         const n = entry.numel();
+        if (dst.len < n) return error.BufferTooSmall;
         const raw = self.rawSlice(entry);
-        const out = try allocator.alloc(f32, n);
-        errdefer allocator.free(out);
         switch (entry.dtype) {
             .f32 => {
                 if (raw.len < n * 4) return error.InvalidModel;
                 if (comptime builtin.cpu.arch.endian() == .little) {
-                    @memcpy(std.mem.sliceAsBytes(out), raw[0 .. n * 4]);
+                    @memcpy(std.mem.sliceAsBytes(dst[0..n]), raw[0 .. n * 4]);
                 } else {
                     for (0..n) |i| {
-                        out[i] = @bitCast(std.mem.readInt(u32, raw[i * 4 ..][0..4], .little));
+                        dst[i] = @bitCast(std.mem.readInt(u32, raw[i * 4 ..][0..4], .little));
                     }
                 }
             },
             .f16, .bf16 => {
                 if (raw.len < n * 2) return error.InvalidModel;
-                quant.dequantizeRow(entry.dtype, raw[0 .. n * 2], out);
+                quant.dequantizeRow(entry.dtype, raw[0 .. n * 2], dst[0..n]);
             },
             else => return error.UnsupportedDtype,
         }
+        return n;
+    }
+
+    /// Read any F32/F16/BF16 tensor as an owned FP32 slice (SIMD-accelerated).
+    pub fn readF32Alloc(self: *const ParsedSafetensors, allocator: std.mem.Allocator, name: []const u8) ![]f32 {
+        const entry = self.entries.get(name) orelse return error.TensorNotFound;
+        const out = try allocator.alloc(f32, entry.numel());
+        errdefer allocator.free(out);
+        _ = try self.readIntoF32(name, out);
         return out;
     }
 
@@ -373,4 +397,10 @@ test "safetensors F16/BF16 round-trip, control-char escaping, and length validat
         try std.testing.expectApproxEqAbs(want, got16, 1e-3);
         try std.testing.expectApproxEqAbs(want, gotbf, 2e-2);
     }
+    try std.testing.expect(parsed.hasTensor("w_f16"));
+    try std.testing.expectEqual(@as(usize, 2), parsed.tensorCount());
+    try std.testing.expectEqual(@as(u64, 32), parsed.totalParams());
+    var stack_dst: [16]f32 = undefined;
+    try std.testing.expectEqual(@as(usize, 16), try parsed.readIntoF32("w_f16", &stack_dst));
+    try std.testing.expectError(error.BufferTooSmall, parsed.readIntoF32("w_f16", stack_dst[0..4]));
 }

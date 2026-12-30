@@ -162,13 +162,49 @@ pub const ParsedGguf = struct {
         };
     }
 
+    pub fn getI64(self: *const ParsedGguf, key: []const u8) ?i64 {
+        const val = self.metadata.get(key) orelse return null;
+        return switch (val) {
+            .i64 => |v| v,
+            .i32 => |v| v,
+            else => null,
+        };
+    }
+
+    pub fn getF64(self: *const ParsedGguf, key: []const u8) ?f64 {
+        const val = self.metadata.get(key) orelse return null;
+        return switch (val) {
+            .f64 => |v| v,
+            .f32 => |v| v,
+            else => null,
+        };
+    }
+
+    pub fn hasTensor(self: *const ParsedGguf, name: []const u8) bool {
+        return self.tensors.contains(name);
+    }
+
+    pub fn tensorCount(self: *const ParsedGguf) usize {
+        return self.tensors.count();
+    }
+
+    pub fn totalParams(self: *const ParsedGguf) u64 {
+        var total: u64 = 0;
+        var it = self.tensors.valueIterator();
+        while (it.next()) |t| total += t.numel();
+        return total;
+    }
+
     pub fn rawSlice(self: *const ParsedGguf, info: TensorInfo) []const u8 {
         return self.bytes[self.data_base + info.offset .. self.data_base + info.offset + info.byte_len];
     }
 
-    pub fn readF32Alloc(self: *const ParsedGguf, allocator: std.mem.Allocator, name: []const u8) ![]f32 {
+    /// Zero-allocation dequantization of any GGUF tensor directly into caller-provided `dst`.
+    /// Returns the number of elements written.
+    pub fn readIntoF32(self: *const ParsedGguf, name: []const u8, dst: []f32) !usize {
         const info = self.tensors.get(name) orelse return error.TensorNotFound;
         const n = info.numel();
+        if (dst.len < n) return error.BufferTooSmall;
         const cols = if (info.n_dims >= 1) info.ne[0] else 1;
         if (cols % info.qtype.blockElements() != 0) return error.InvalidModel;
         const rows = if (cols > 0) n / cols else 0;
@@ -176,10 +212,17 @@ pub const ParsedGguf = struct {
         const rb = info.qtype.rowBytes(cols);
         const need = std.math.mul(usize, rows, rb) catch return error.InvalidModel;
         if (raw.len < need) return error.InvalidModel;
-        const out = try allocator.alloc(f32, n);
         for (0..rows) |r| {
-            quant.dequantizeRow(info.qtype, raw[r * rb .. (r + 1) * rb], out[r * cols .. (r + 1) * cols]);
+            quant.dequantizeRow(info.qtype, raw[r * rb .. (r + 1) * rb], dst[r * cols .. (r + 1) * cols]);
         }
+        return n;
+    }
+
+    pub fn readF32Alloc(self: *const ParsedGguf, allocator: std.mem.Allocator, name: []const u8) ![]f32 {
+        const info = self.tensors.get(name) orelse return error.TensorNotFound;
+        const out = try allocator.alloc(f32, info.numel());
+        errdefer allocator.free(out);
+        _ = try self.readIntoF32(name, out);
         return out;
     }
 
@@ -576,6 +619,13 @@ test "GGUF writeToBytes -> parse round-trip with Q8_0 weights" {
     const out = try parsed.readF32Alloc(a, "test.q8");
     defer a.free(out);
     for (0..32) |i| try std.testing.expectApproxEqAbs(row_f32[i], out[i], 0.05);
+
+    try std.testing.expect(parsed.hasTensor("test.q8"));
+    try std.testing.expectEqual(@as(usize, 1), parsed.tensorCount());
+    try std.testing.expectEqual(@as(u64, 32), parsed.totalParams());
+    var stack_q8: [32]f32 = undefined;
+    try std.testing.expectEqual(@as(usize, 32), try parsed.readIntoF32("test.q8", &stack_q8));
+    try std.testing.expectError(error.BufferTooSmall, parsed.readIntoF32("test.q8", stack_q8[0..8]));
 
     // Invalid unaligned block size and mismatched payload length are rejected on write.
     try std.testing.expectError(error.InvalidArgument, writeToBytes(a, &.{}, &.{
