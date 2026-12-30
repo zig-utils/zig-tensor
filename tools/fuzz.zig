@@ -186,6 +186,23 @@ pub fn main(init: std.process.Init) !void {
                 var durs: [4]u32 = undefined;
                 try tensor.tts_ops.monotonicAlignmentSearch(init.gpa, vals[0..n], 2, n / 2, durs[0..2]);
                 if (durs[0] + durs[1] != n / 2) return error.InvalidMas;
+                var cg = try tensor.ctc.ctcGreedyDecode(init.gpa, vals[0..n], n / 4, 4, 0);
+                defer cg.deinit(init.gpa);
+                var ctc_lps = vals;
+                tensor.ops.logSoftmaxRowsInplace(ctc_lps[0..((n / 4) * 4)], n / 4, 4);
+                const cbeams = try tensor.ctc.ctcPrefixBeamSearch(init.gpa, ctc_lps[0..((n / 4) * 4)], n / 4, 4, 0, 3, 3);
+                defer tensor.ctc.deinitHypotheses(init.gpa, cbeams);
+                var mask: [64]u8 = undefined;
+                tensor.vision.thresholdMask(vals[0..n], 0.0, mask[0..n]);
+                const blobs = try tensor.vision.connectedComponentsBboxes(init.gpa, mask[0..n], vals[0..n], 1, n, 1);
+                defer init.gpa.free(blobs);
+                const segs = try tensor.spectral.vadEnergySegments(init.gpa, vals[0..n], 1000, .{
+                    .frame_ms = 2,
+                    .min_speech_ms = 2,
+                    .min_silence_ms = 2,
+                    .pad_ms = 1,
+                });
+                defer init.gpa.free(segs);
             }
             tensor.spectral.preEmphasisInplace(vals[0..n], 0.97);
             tensor.spectral.deEmphasisInplace(vals[0..n], 0.97);
