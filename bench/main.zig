@@ -10,6 +10,8 @@ var lin_x: [64 * 512]f32 = undefined;
 var lin_y: [64 * 512]f32 = undefined;
 var lin_w_q8: tensor.WeightMatrix = .{};
 var lin_w_q4: tensor.WeightMatrix = .{};
+var lin_w_q2k: tensor.WeightMatrix = .{};
+var lin_w_q3k: tensor.WeightMatrix = .{};
 var lin_w_q4k: tensor.WeightMatrix = .{};
 var lin_w_q5k: tensor.WeightMatrix = .{};
 var lin_w_q6k: tensor.WeightMatrix = .{};
@@ -30,6 +32,7 @@ var sm_buf: [32000]f32 = undefined;
 var conv_in: [64 * 256]f32 = undefined;
 var conv_out: [64 * 256]f32 = undefined;
 var conv_w: tensor.WeightMatrix = .{};
+var dw1d_w: [64 * 7]f32 = undefined;
 
 var conv2d_in: [32 * 32 * 32]f32 = undefined;
 var conv2d_out: [32 * 32 * 32]f32 = undefined;
@@ -67,6 +70,16 @@ fn benchLinearQ8() void {
 
 fn benchLinearQ4() void {
     tensor.gemm.linearForward(64, &lin_w_q4, &lin_x, null, &lin_y, 1);
+    sink += lin_y[0];
+}
+
+fn benchLinearQ2K() void {
+    tensor.gemm.linearForward(64, &lin_w_q2k, &lin_x, null, &lin_y, 1);
+    sink += lin_y[0];
+}
+
+fn benchLinearQ3K() void {
+    tensor.gemm.linearForward(64, &lin_w_q3k, &lin_x, null, &lin_y, 1);
     sink += lin_y[0];
 }
 
@@ -122,6 +135,11 @@ fn benchSoftmax() void {
 
 fn benchConv1d() void {
     tensor.conv.conv1d(bench_alloc, &conv_in, 64, 256, &conv_w, null, 3, .{ .padding = 1 }, &conv_out, 1) catch unreachable;
+    sink += conv_out[0];
+}
+
+fn benchDepthwiseConv1d() void {
+    tensor.conv.depthwiseConv1d(&conv_in, 64, 256, &dw1d_w, null, 7, .{ .padding = 3 }, &conv_out) catch unreachable;
     sink += conv_out[0];
 }
 
@@ -203,6 +221,7 @@ pub fn main(init: std.process.Init) !void {
     for (&act_buf) |*v| v.* = rng.float(f32) * 4.0 - 2.0;
     for (&sm_buf) |*v| v.* = rng.float(f32) * 10.0 - 5.0;
     for (&conv_in) |*v| v.* = rng.float(f32) - 0.5;
+    for (&dw1d_w) |*v| v.* = rng.float(f32) - 0.5;
     for (&conv2d_in) |*v| v.* = rng.float(f32) - 0.5;
     for (&convt2d_in) |*v| v.* = rng.float(f32) - 0.5;
     for (&dw2d_w) |*v| v.* = rng.float(f32) - 0.5;
@@ -225,6 +244,10 @@ pub fn main(init: std.process.Init) !void {
     defer lin_w_q8.deinit(init.gpa);
     lin_w_q4 = try tensor.WeightMatrix.fromQuantized(init.gpa, 512, 512, w_dense, .q4_0);
     defer lin_w_q4.deinit(init.gpa);
+    lin_w_q2k = try tensor.WeightMatrix.fromQuantized(init.gpa, 512, 512, w_dense, .q2_k);
+    defer lin_w_q2k.deinit(init.gpa);
+    lin_w_q3k = try tensor.WeightMatrix.fromQuantized(init.gpa, 512, 512, w_dense, .q3_k);
+    defer lin_w_q3k.deinit(init.gpa);
     lin_w_q4k = try tensor.WeightMatrix.fromQuantized(init.gpa, 512, 512, w_dense, .q4_k);
     defer lin_w_q4k.deinit(init.gpa);
     lin_w_q5k = try tensor.WeightMatrix.fromQuantized(init.gpa, 512, 512, w_dense, .q5_k);
@@ -256,6 +279,8 @@ pub fn main(init: std.process.Init) !void {
     try suite.add("sgemm NT 256x256x256", benchSgemmNT256);
     try suite.add("linear Q8_0 64x512x512", benchLinearQ8);
     try suite.add("linear Q4_0 64x512x512", benchLinearQ4);
+    try suite.add("linear Q2_K 64x512x512", benchLinearQ2K);
+    try suite.add("linear Q3_K 64x512x512", benchLinearQ3K);
     try suite.add("linear Q4_K 64x512x512", benchLinearQ4K);
     try suite.add("linear Q5_K 64x512x512", benchLinearQ5K);
     try suite.add("linear Q6_K 64x512x512", benchLinearQ6K);
@@ -267,6 +292,7 @@ pub fn main(init: std.process.Init) !void {
     try suite.add("geluApproxInplace 65536", benchGeluApprox);
     try suite.add("softmaxInplace 32000", benchSoftmax);
     try suite.add("conv1d 64->64 k=3 T=256", benchConv1d);
+    try suite.add("depthwiseConv1d 64c k=7 T=256", benchDepthwiseConv1d);
     try suite.add("conv2d 32->32 3x3 32x32", benchConv2d);
     try suite.add("depthwiseConv2d 32c 3x3 32x32", benchDepthwiseConv2d);
     try suite.add("convTranspose2d 16->16 4x4 s2", benchConvTranspose2d);
