@@ -301,3 +301,111 @@ test "applyLogitBias, presence/frequency penalty, softmaxEntropy, and perplexity
     const lps = [_]f32{ -@log(@as(f32, 4.0)), -@log(@as(f32, 4.0)), -@log(@as(f32, 4.0)) };
     try std.testing.expectApproxEqAbs(@as(f32, 4.0), perplexityFromLogProbs(&lps), 1e-4);
 }
+
+/// Mask out disallowed token IDs in-place by setting `logits[id] = -inf` (e.g. suppressing
+/// special/timestamp tokens or enforcing minimum sequence length).
+pub fn banTokens(logits: []f32, banned_ids: []const u32) void {
+    const ninf = -math.inf(f32);
+    for (banned_ids) |id| {
+        if (id < logits.len) logits[id] = ninf;
+    }
+}
+
+/// Adaptive perplexity sampling state for Mirostat v2 (Basu et al. 2020 / llama.cpp).
+pub const MirostatV2State = struct {
+    /// Target cross-entropy / surprise in bits (typically `3.0`–`5.0`).
+    tau: f32 = 5.0,
+    /// Learning rate for `mu` updates (typically `0.1`).
+    eta: f32 = 0.1,
+    /// Current maximum surprise threshold (initialized to `2 * tau`).
+    mu: f32 = 10.0,
+
+    pub fn init(tau: f32, eta: f32) MirostatV2State {
+        return .{ .tau = tau, .eta = eta, .mu = 2.0 * tau };
+    }
+
+    pub fn reset(self: *MirostatV2State) void {
+        self.mu = 2.0 * self.tau;
+    }
+};
+
+/// Sample a token ID using Mirostat v2 adaptive surprise truncation and update `state.mu`.
+pub fn sampleMirostatV2(
+    allocator: std.mem.Allocator,
+    logits: []f32,
+    state: *MirostatV2State,
+    temperature: f32,
+    rng: std.Random,
+) !usize {
+    if (logits.len == 0) return error.InvalidArgument;
+    if (temperature <= 0.0) return argmax(logits);
+    applyTemperature(logits, temperature);
+
+    const items = try allocator.alloc(ScoredToken, logits.len);
+    defer allocator.free(items);
+    for (logits, 0..) |v, i| {
+        items[i] = .{ .id = i, .val = if (math.isNan(v)) -math.inf(f32) else v };
+    }
+    std.mem.sort(ScoredToken, items, {}, ScoredToken.greaterThan);
+
+    const max_logit = items[0].val;
+    if (!math.isFinite(max_logit)) return items[0].id;
+
+    var sum_exp: f64 = 0.0;
+    for (items) |*it| {
+        const e = @exp(@as(f64, it.val - max_logit));
+        it.val = @floatCast(e);
+        sum_exp += e;
+    }
+    if (sum_exp <= 0.0 or !math.isFinite(sum_exp)) return items[0].id;
+    const inv_sum: f32 = @floatCast(1.0 / sum_exp);
+    for (items) |*it| it.val *= inv_sum;
+
+    // Truncate candidates with surprise -log2(p) > state.mu (always keep top-1)
+    var n_active: usize = 1;
+    while (n_active < items.len) : (n_active += 1) {
+        const p = items[n_active].val;
+        if (p <= 0.0 or -math.log2(p) > state.mu) break;
+    }
+
+    var total_p: f64 = 0.0;
+    for (items[0..n_active]) |it| total_p += it.val;
+    const draw = rng.float(f64) * total_p;
+    var acc: f64 = 0.0;
+    var chosen = items[n_active - 1];
+    for (items[0..n_active]) |it| {
+        acc += it.val;
+        if (draw <= acc) {
+            chosen = it;
+            break;
+        }
+    }
+
+    const p_sel = @max(chosen.val, 1e-12);
+    const observed_surprise = -math.log2(p_sel);
+    const err = observed_surprise - state.tau;
+    state.mu -= state.eta * err;
+    return chosen.id;
+}
+
+test "banTokens and MirostatV2 adaptive sampling" {
+    const a = std.testing.allocator;
+    var l = [_]f32{ 1.0, 5.0, 3.0, 2.0 };
+    banTokens(&l, &.{ 1, 99 });
+    try std.testing.expectEqual(@as(usize, 2), argmax(&l));
+    try std.testing.expect(math.isNegativeInf(l[1]));
+
+    var state = MirostatV2State.init(2.0, 0.2);
+    const init_mu = state.mu;
+    var prng = std.Random.DefaultPrng.init(123);
+    const peaked = [_]f32{ 10.0, 0.0, 0.0, 0.0, 0.0 };
+    for (0..8) |_| {
+        var buf = peaked;
+        const tok = try sampleMirostatV2(a, &buf, &state, 1.0, prng.random());
+        try std.testing.expect(tok < peaked.len);
+    }
+    // Peaked distribution has surprise ~0 < tau=2.0 -> mu should increase to encourage diversity!
+    try std.testing.expect(state.mu > init_mu);
+    state.reset();
+    try std.testing.expectApproxEqAbs(init_mu, state.mu, 1e-6);
+}
