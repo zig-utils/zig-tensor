@@ -109,6 +109,27 @@ pub const ParsedNpy = struct {
                 out[i] = @floatFromInt(std.mem.readInt(i64, self.data[i * 8 ..][0..8], e));
             },
         }
+        if (self.fortran_order and self.ndim >= 2 and n > 1) {
+            const reordered = try allocator.alloc(f32, n);
+            defer allocator.free(out);
+            var f_stride: [8]usize = @splat(1);
+            for (1..self.ndim) |d| f_stride[d] = f_stride[d - 1] * self.shape[d - 1];
+            var coords: [8]usize = @splat(0);
+            for (0..n) |c_idx| {
+                var f_idx: usize = 0;
+                for (0..self.ndim) |d| f_idx += coords[d] * f_stride[d];
+                reordered[c_idx] = out[f_idx];
+                // Increment multi-index in C (row-major) order
+                var d = self.ndim;
+                while (d > 0) {
+                    d -= 1;
+                    coords[d] += 1;
+                    if (coords[d] < self.shape[d]) break;
+                    coords[d] = 0;
+                }
+            }
+            return reordered;
+        }
         return out;
     }
 };
@@ -249,16 +270,13 @@ pub fn parse(bytes: []const u8) !ParsedNpy {
     };
 }
 
-/// Serialize a float32 tensor into a 64-byte-aligned NumPy `.npy` v1.0 byte buffer.
-pub fn writeF32ToBytes(allocator: std.mem.Allocator, shape: []const usize, values: []const f32) ![]u8 {
+fn buildNpyPrefix(allocator: std.mem.Allocator, descr: []const u8, shape: []const usize, payload_bytes: usize) !struct { buf: []u8, data_off: usize } {
     if (shape.len > 8) return error.InvalidArgument;
-    var numel: usize = 1;
-    for (shape) |d| numel = try std.math.mul(usize, numel, d);
-    if (values.len != numel) return error.InvalidArgument;
-
     var hdr: std.ArrayList(u8) = .empty;
     defer hdr.deinit(allocator);
-    try hdr.appendSlice(allocator, "{'descr': '<f4', 'fortran_order': False, 'shape': (");
+    try hdr.appendSlice(allocator, "{'descr': '");
+    try hdr.appendSlice(allocator, descr);
+    try hdr.appendSlice(allocator, "', 'fortran_order': False, 'shape': (");
     for (shape, 0..) |d, i| {
         if (i > 0) try hdr.appendSlice(allocator, ", ");
         var nb: [32]u8 = undefined;
@@ -270,29 +288,62 @@ pub fn writeF32ToBytes(allocator: std.mem.Allocator, shape: []const usize, value
     // Pad header (including 10-byte prefix + trailing '\n') to 64-byte boundary per NPY spec
     const total_unpadded = 10 + hdr.items.len + 1;
     const aligned = std.mem.alignForward(usize, total_unpadded, 64);
-    const pad_spaces = aligned - total_unpadded;
-    for (0..pad_spaces) |_| try hdr.append(allocator, ' ');
+    for (0..aligned - total_unpadded) |_| try hdr.append(allocator, ' ');
     try hdr.append(allocator, '\n');
     if (hdr.items.len > std.math.maxInt(u16)) return error.InvalidArgument;
 
-    const payload_bytes = try std.math.mul(usize, numel, 4);
-    const out = try allocator.alloc(u8, 10 + hdr.items.len + payload_bytes);
+    const data_off = 10 + hdr.items.len;
+    const out = try allocator.alloc(u8, data_off + payload_bytes);
     @memcpy(out[0..6], &NPY_MAGIC);
     out[6] = 1;
     out[7] = 0;
     std.mem.writeInt(u16, out[8..10], @intCast(hdr.items.len), .little);
-    @memcpy(out[10 .. 10 + hdr.items.len], hdr.items);
-    if (comptime builtin.cpu.arch.endian() == .little) {
-        @memcpy(out[10 + hdr.items.len ..], std.mem.sliceAsBytes(values));
-    } else {
-        for (values, 0..) |v, i| {
-            std.mem.writeInt(u32, out[10 + hdr.items.len + i * 4 ..][0..4], @bitCast(v), .little);
-        }
-    }
-    return out;
+    @memcpy(out[10..data_off], hdr.items);
+    return .{ .buf = out, .data_off = data_off };
 }
 
-test "npy writeF32ToBytes -> parse -> readF32Alloc round-trip (1D, 2D, scalar)" {
+/// Serialize a float32 tensor into a 64-byte-aligned NumPy `.npy` v1.0 byte buffer (`<f4`).
+pub fn writeF32ToBytes(allocator: std.mem.Allocator, shape: []const usize, values: []const f32) ![]u8 {
+    var numel: usize = 1;
+    for (shape) |d| numel = try std.math.mul(usize, numel, d);
+    if (values.len != numel) return error.InvalidArgument;
+    const payload_bytes = try std.math.mul(usize, numel, 4);
+    const res = try buildNpyPrefix(allocator, "<f4", shape, payload_bytes);
+    if (comptime builtin.cpu.arch.endian() == .little) {
+        @memcpy(res.buf[res.data_off..], std.mem.sliceAsBytes(values));
+    } else {
+        for (values, 0..) |v, i| {
+            std.mem.writeInt(u32, res.buf[res.data_off + i * 4 ..][0..4], @bitCast(v), .little);
+        }
+    }
+    return res.buf;
+}
+
+/// Serialize a float32 tensor quantized to IEEE float16 (`<f2`) into a `.npy` v1.0 buffer.
+pub fn writeF16ToBytes(allocator: std.mem.Allocator, shape: []const usize, values: []const f32) ![]u8 {
+    var numel: usize = 1;
+    for (shape) |d| numel = try std.math.mul(usize, numel, d);
+    if (values.len != numel) return error.InvalidArgument;
+    const payload_bytes = try std.math.mul(usize, numel, 2);
+    const res = try buildNpyPrefix(allocator, "<f2", shape, payload_bytes);
+    quant.quantizeRowF16(values, res.buf[res.data_off..]);
+    return res.buf;
+}
+
+/// Serialize an int32 tensor (`<i4`, e.g. token IDs or phoneme durations) into a `.npy` v1.0 buffer.
+pub fn writeI32ToBytes(allocator: std.mem.Allocator, shape: []const usize, values: []const i32) ![]u8 {
+    var numel: usize = 1;
+    for (shape) |d| numel = try std.math.mul(usize, numel, d);
+    if (values.len != numel) return error.InvalidArgument;
+    const payload_bytes = try std.math.mul(usize, numel, 4);
+    const res = try buildNpyPrefix(allocator, "<i4", shape, payload_bytes);
+    for (values, 0..) |v, i| {
+        std.mem.writeInt(i32, res.buf[res.data_off + i * 4 ..][0..4], v, .little);
+    }
+    return res.buf;
+}
+
+test "npy writeF32/F16/I32 -> parse -> readF32Alloc and Fortran-order transpose" {
     const a = std.testing.allocator;
     const vals = [_]f32{ 1.5, -2.25, 0.0, 3.75, -0.5, 4.0 };
 
@@ -308,12 +359,44 @@ test "npy writeF32ToBytes -> parse -> readF32Alloc round-trip (1D, 2D, scalar)" 
     defer a.free(out);
     try std.testing.expectEqualSlices(f32, &vals, out);
 
-    // 1D tuple `(6,)`
+    // F16 & I32 round-trips
+    const f16_bytes = try writeF16ToBytes(a, &.{ 2, 3 }, &vals);
+    defer a.free(f16_bytes);
+    const pf16 = try parse(f16_bytes);
+    try std.testing.expectEqual(NpyDtype.f16, pf16.dtype);
+    const out_f16 = try pf16.readF32Alloc(a);
+    defer a.free(out_f16);
+    for (vals, out_f16) |want, got| try std.testing.expectApproxEqAbs(want, got, 1e-2);
+
+    const ints = [_]i32{ 10, -20, 30, 40 };
+    const i32_bytes = try writeI32ToBytes(a, &.{ 2, 2 }, &ints);
+    defer a.free(i32_bytes);
+    const pi32 = try parse(i32_bytes);
+    try std.testing.expectEqual(NpyDtype.i32, pi32.dtype);
+    const out_i32 = try pi32.readF32Alloc(a);
+    defer a.free(out_i32);
+    try std.testing.expectEqualSlices(f32, &.{ 10, -20, 30, 40 }, out_i32);
+
+    // Fortran-order 2x3 matrix [[1,2,3],[4,5,6]] stored column-major [1,4,2,5,3,6] -> C-order [1,2,3,4,5,6]
+    const f_hdr = "{'descr': '<f4', 'fortran_order': True, 'shape': (2, 3), }\n";
+    const col_major = [_]f32{ 1, 4, 2, 5, 3, 6 };
+    var f_buf: [10 + f_hdr.len + 24]u8 = undefined;
+    @memcpy(f_buf[0..6], &NPY_MAGIC);
+    f_buf[6] = 1;
+    f_buf[7] = 0;
+    std.mem.writeInt(u16, f_buf[8..10], @intCast(f_hdr.len), .little);
+    @memcpy(f_buf[10 .. 10 + f_hdr.len], f_hdr);
+    @memcpy(f_buf[10 + f_hdr.len ..], std.mem.sliceAsBytes(&col_major));
+    const pf = try parse(&f_buf);
+    try std.testing.expect(pf.fortran_order);
+    const out_f = try pf.readF32Alloc(a);
+    defer a.free(out_f);
+    try std.testing.expectEqualSlices(f32, &.{ 1, 2, 3, 4, 5, 6 }, out_f);
+
+    // 1D tuple `(6,)` & mismatched length rejected
     const bytes1d = try writeF32ToBytes(a, &.{6}, &vals);
     defer a.free(bytes1d);
     const p1 = try parse(bytes1d);
     try std.testing.expectEqualSlices(usize, &.{6}, p1.shapeSlice());
-
-    // Mismatched length rejected
     try std.testing.expectError(error.InvalidArgument, writeF32ToBytes(a, &.{ 2, 2 }, &vals));
 }
