@@ -100,6 +100,14 @@ const symbols = {
     args: [FFIType.u64, FFIType.u64, FFIType.u64, FFIType.u64, FFIType.u64],
     returns: FFIType.u64,
   },
+  zt_dc_offset_remove_inplace_v1: { args: [FFIType.ptr, FFIType.u64, FFIType.ptr], returns: FFIType.i32 },
+  zt_causal_mask_inplace_v1: { args: [FFIType.ptr, FFIType.u64, FFIType.u64, FFIType.u64], returns: FFIType.i32 },
+  zt_grad_norm_v1: { args: [FFIType.ptr, FFIType.u64, FFIType.ptr], returns: FFIType.i32 },
+  zt_focal_loss_v1: {
+    args: [FFIType.ptr, FFIType.ptr, FFIType.ptr, FFIType.u64, FFIType.f32, FFIType.f32, FFIType.ptr],
+    returns: FFIType.i32,
+  },
+  zt_alibi_slopes_v1: { args: [FFIType.u64, FFIType.ptr], returns: FFIType.i32 },
 } as const
 
 function load() {
@@ -370,4 +378,41 @@ export function bceWithLogitsLossAndGrad(
 
 export function conv2dOutDim(inSize: number, kernel: number, stride = 1, pad = 0, dilation = 1): number {
   return Number(lib.symbols.zt_conv2d_out_dim_v1(inSize, kernel, stride, pad, dilation))
+}
+
+export function dcOffsetRemoveInplace(pcm: Float32Array): number {
+  const out = new Float32Array(1)
+  if (pcm.length > 0) check(lib.symbols.zt_dc_offset_remove_inplace_v1(ptr(pcm), pcm.length, ptr(out)))
+  return out[0]!
+}
+
+export function causalMaskInplace(scores: Float32Array, qLen: number, kLen: number, qOffset = 0): Float32Array {
+  if (scores.length < qLen * kLen) throw new TensorError(Status.invalidArgument)
+  if (qLen > 0 && kLen > 0) check(lib.symbols.zt_causal_mask_inplace_v1(ptr(scores), qLen, kLen, qOffset))
+  return scores
+}
+
+export function gradNorm(grads: Float32Array): number {
+  const out = new Float32Array(1)
+  if (grads.length > 0) check(lib.symbols.zt_grad_norm_v1(ptr(grads), grads.length, ptr(out)))
+  return out[0]!
+}
+
+export function focalLossAndGrad(
+  logits: Float32Array,
+  targets: Float32Array,
+  alpha = 0.25,
+  gamma = 2.0,
+  gradOut = new Float32Array(logits.length),
+): { loss: number; grad: Float32Array } {
+  if (logits.length !== targets.length || gradOut.length < logits.length) throw new TensorError(Status.invalidArgument)
+  const out = new Float32Array(1)
+  if (logits.length > 0) check(lib.symbols.zt_focal_loss_v1(ptr(logits), ptr(targets), ptr(gradOut), logits.length, alpha, gamma, ptr(out)))
+  return { loss: out[0]!, grad: gradOut }
+}
+
+export function alibiSlopes(nHeads: number): Float32Array {
+  const out = new Float32Array(nHeads)
+  if (nHeads > 0) check(lib.symbols.zt_alibi_slopes_v1(nHeads, ptr(out)))
+  return out
 }

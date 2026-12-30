@@ -420,6 +420,64 @@ export fn zt_conv2d_out_dim_v1(in_size: usize, kernel: usize, stride: usize, pad
     return tensor.conv2d.conv2dOutDim(in_size, kernel, stride, pad, dilation);
 }
 
+export fn zt_dc_offset_remove_inplace_v1(pcm: ?[*]f32, n: usize, out_offset: ?*f32) Status {
+    if (n == 0) {
+        if (out_offset) |oo| oo.* = 0.0;
+        return .ok;
+    }
+    const pp = pcm orelse return .invalid_argument;
+    const off = tensor.spectral.dcOffsetRemoveInplace(pp[0..n]);
+    if (out_offset) |oo| oo.* = off;
+    return .ok;
+}
+
+export fn zt_causal_mask_inplace_v1(scores: ?[*]f32, q_len: usize, k_len: usize, q_offset: usize) Status {
+    if (q_len == 0 or k_len == 0) return .ok;
+    const sp = scores orelse return .invalid_argument;
+    const total = std.math.mul(usize, q_len, k_len) catch return .invalid_argument;
+    tensor.ops.causalMaskInplace(sp[0..total], q_len, k_len, q_offset);
+    return .ok;
+}
+
+export fn zt_grad_norm_v1(grads: ?[*]const f32, n: usize, out_norm: ?*f32) Status {
+    const on = out_norm orelse return .invalid_argument;
+    if (n == 0) {
+        on.* = 0.0;
+        return .ok;
+    }
+    const gp = grads orelse return .invalid_argument;
+    on.* = tensor.autograd.gradNorm(gp[0..n]);
+    return .ok;
+}
+
+export fn zt_focal_loss_v1(
+    logits: ?[*]const f32,
+    targets: ?[*]const f32,
+    grad_out: ?[*]f32,
+    n: usize,
+    alpha: f32,
+    gamma: f32,
+    out_loss: ?*f32,
+) Status {
+    const ol = out_loss orelse return .invalid_argument;
+    if (n == 0) {
+        ol.* = 0.0;
+        return .ok;
+    }
+    const lp = logits orelse return .invalid_argument;
+    const tp = targets orelse return .invalid_argument;
+    const gp = grad_out orelse return .invalid_argument;
+    ol.* = tensor.autograd.focalLossAndGrad(lp[0..n], tp[0..n], alpha, gamma, gp[0..n]);
+    return .ok;
+}
+
+export fn zt_alibi_slopes_v1(n_heads: usize, out: ?[*]f32) Status {
+    if (n_heads == 0) return .ok;
+    const op = out orelse return .invalid_argument;
+    tensor.tts_ops.alibiSlopes(n_heads, op[0..n_heads]);
+    return .ok;
+}
+
 test "C ABI capabilities, format detection, SGEMM, norms, quant, and DSP" {
     try std.testing.expect(zt_version_v1() >= 100);
     var caps = Capabilities{ .size = @sizeOf(Capabilities), .use_accelerate = 0, .use_metal = 0, .cpu_variant = 0, ._pad0 = 0, .max_workers = 0 };
@@ -544,4 +602,28 @@ test "C ABI capabilities, format detection, SGEMM, norms, quant, and DSP" {
     try std.testing.expectEqual(Status.ok, zt_bce_with_logits_loss_v1(&bce_l, &bce_t, &bce_g, 2, &bce_loss));
     try std.testing.expectApproxEqAbs(@log(@as(f32, 2.0)), bce_loss, 1e-5);
     try std.testing.expectEqual(@as(usize, 14), zt_conv2d_out_dim_v1(28, 3, 2, 1, 1));
+
+    // Wave 4 exports: DC offset, causal mask, grad norm, focal loss, ALiBi slopes
+    var dc = [_]f32{ 3.0, 5.0, 3.0, 5.0 };
+    var dc_off: f32 = 0.0;
+    try std.testing.expectEqual(Status.ok, zt_dc_offset_remove_inplace_v1(&dc, dc.len, &dc_off));
+    try std.testing.expectApproxEqAbs(@as(f32, 4.0), dc_off, 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, -1.0), dc[0], 1e-5);
+
+    var mask_s: [4]f32 = .{ 1, 1, 1, 1 };
+    try std.testing.expectEqual(Status.ok, zt_causal_mask_inplace_v1(&mask_s, 2, 2, 0));
+    try std.testing.expect(std.math.isNegativeInf(mask_s[1]));
+    try std.testing.expectEqual(@as(f32, 1.0), mask_s[3]);
+
+    var gn: f32 = 0.0;
+    try std.testing.expectEqual(Status.ok, zt_grad_norm_v1(&.{ 3.0, 4.0 }, 2, &gn));
+    try std.testing.expectApproxEqAbs(@as(f32, 5.0), gn, 1e-5);
+
+    var fl_loss: f32 = 0.0;
+    try std.testing.expectEqual(Status.ok, zt_focal_loss_v1(&bce_l, &bce_t, &bce_g, 2, -1.0, 0.0, &fl_loss));
+    try std.testing.expectApproxEqAbs(bce_loss, fl_loss, 1e-5);
+
+    var slopes: [4]f32 = undefined;
+    try std.testing.expectEqual(Status.ok, zt_alibi_slopes_v1(4, &slopes));
+    try std.testing.expectApproxEqAbs(@as(f32, 0.25), slopes[0], 1e-5);
 }

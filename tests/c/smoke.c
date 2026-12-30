@@ -98,5 +98,22 @@ int main(void) {
   if (zt_bce_with_logits_loss_v1(bl, bt, bg, 2, &bloss) != ZT_OK || fabsf(bloss - logf(2.0f)) > 1e-4f) return 35;
   if (zt_conv2d_out_dim_v1(28, 3, 2, 1, 1) != 14) return 36;
 
+  float dc[4] = {3.0f, 5.0f, 3.0f, 5.0f};
+  float dc_off = 0.0f;
+  if (zt_dc_offset_remove_inplace_v1(dc, 4, &dc_off) != ZT_OK || fabsf(dc_off - 4.0f) > 1e-4f) return 37;
+
+  float cm[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+  if (zt_causal_mask_inplace_v1(cm, 2, 2, 0) != ZT_OK || !isinf(cm[1]) || cm[1] > 0.0f) return 38;
+
+  const float gv[2] = {3.0f, 4.0f};
+  float gn = 0.0f;
+  if (zt_grad_norm_v1(gv, 2, &gn) != ZT_OK || fabsf(gn - 5.0f) > 1e-4f) return 39;
+
+  float fl = 0.0f;
+  if (zt_focal_loss_v1(bl, bt, bg, 2, -1.0f, 0.0f, &fl) != ZT_OK || fabsf(fl - bloss) > 1e-4f) return 40;
+
+  float slopes[4] = {0};
+  if (zt_alibi_slopes_v1(4, slopes) != ZT_OK || fabsf(slopes[0] - 0.25f) > 1e-4f) return 41;
+
   return 0;
 }

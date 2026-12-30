@@ -157,6 +157,19 @@ zt_status_t zt_bce_with_logits_loss_v1(
     float *out_loss);
 size_t zt_conv2d_out_dim_v1(size_t in_size, size_t kernel, size_t stride, size_t pad, size_t dilation);
 
+zt_status_t zt_dc_offset_remove_inplace_v1(float *pcm, size_t n, float *out_offset);
+zt_status_t zt_causal_mask_inplace_v1(float *scores, size_t q_len, size_t k_len, size_t q_offset);
+zt_status_t zt_grad_norm_v1(const float *grads, size_t n, float *out_norm);
+zt_status_t zt_focal_loss_v1(
+    const float *logits,
+    const float *targets,
+    float *grad_out,
+    size_t n,
+    float alpha,
+    float gamma,
+    float *out_loss);
+zt_status_t zt_alibi_slopes_v1(size_t n_heads, float *out);
+
 #ifdef __cplusplus
 }
 #endif

@@ -1,18 +1,23 @@
 import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'bun:test'
 import {
+  alibiSlopes,
   argmax,
   batchNorm2dInplace,
   bceWithLogitsLossAndGrad,
   capabilities,
+  causalMaskInplace,
   conv2dOutDim,
   cosineSimilarity,
+  dcOffsetRemoveInplace,
   deEmphasisInplace,
   dequantizeRow,
   detectFormat,
   fadeInOutInplace,
+  focalLossAndGrad,
   geluApproxInplace,
   geluInplace,
+  gradNorm,
   layerNorm,
   leakyReluInplace,
   logSoftmaxInplace,
@@ -146,5 +151,18 @@ describe('zig-tensor Bun FFI', () => {
     const bce = bceWithLogitsLossAndGrad(new Float32Array([0, 0]), new Float32Array([1, 0]))
     expect(bce.loss).toBeCloseTo(Math.log(2), 5)
     expect(conv2dOutDim(28, 3, 2, 1, 1)).toBe(14)
+
+    const dc = new Float32Array([3, 5, 3, 5])
+    expect(dcOffsetRemoveInplace(dc)).toBeCloseTo(4, 5)
+    expect(dc[0]!).toBeCloseTo(-1, 5)
+
+    const cm = causalMaskInplace(new Float32Array([1, 1, 1, 1]), 2, 2, 0)
+    expect(cm[1]!).toBe(-Infinity)
+    expect(cm[3]!).toBe(1)
+
+    expect(gradNorm(new Float32Array([3, 4]))).toBeCloseTo(5, 5)
+    const fl = focalLossAndGrad(new Float32Array([0, 0]), new Float32Array([1, 0]), -1, 0)
+    expect(fl.loss).toBeCloseTo(bce.loss, 5)
+    expect(alibiSlopes(4)[0]!).toBeCloseTo(0.25, 5)
   })
 })
