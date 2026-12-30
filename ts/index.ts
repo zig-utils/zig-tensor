@@ -108,6 +108,17 @@ const symbols = {
     returns: FFIType.i32,
   },
   zt_alibi_slopes_v1: { args: [FFIType.u64, FFIType.ptr], returns: FFIType.i32 },
+  zt_hard_swish_inplace_v1: { args: [FFIType.ptr, FFIType.u64], returns: FFIType.i32 },
+  zt_elu_inplace_v1: { args: [FFIType.ptr, FFIType.u64, FFIType.f32], returns: FFIType.i32 },
+  zt_apply_gain_db_inplace_v1: { args: [FFIType.ptr, FFIType.u64, FFIType.f32], returns: FFIType.i32 },
+  zt_rms_norm_residual_v1: {
+    args: [FFIType.ptr, FFIType.ptr, FFIType.ptr, FFIType.ptr, FFIType.u64, FFIType.u64, FFIType.f32],
+    returns: FFIType.i32,
+  },
+  zt_label_smoothed_ce_v1: {
+    args: [FFIType.ptr, FFIType.u64, FFIType.u64, FFIType.f32, FFIType.ptr, FFIType.ptr],
+    returns: FFIType.i32,
+  },
 } as const
 
 function load() {
@@ -415,4 +426,45 @@ export function alibiSlopes(nHeads: number): Float32Array {
   const out = new Float32Array(nHeads)
   if (nHeads > 0) check(lib.symbols.zt_alibi_slopes_v1(nHeads, ptr(out)))
   return out
+}
+
+export function hardSwishInplace(x: Float32Array): Float32Array {
+  if (x.length > 0) check(lib.symbols.zt_hard_swish_inplace_v1(ptr(x), x.length))
+  return x
+}
+
+export function eluInplace(x: Float32Array, alpha = 1.0): Float32Array {
+  if (x.length > 0) check(lib.symbols.zt_elu_inplace_v1(ptr(x), x.length, alpha))
+  return x
+}
+
+export function applyGainDbInplace(pcm: Float32Array, gainDb: number): Float32Array {
+  if (pcm.length > 0) check(lib.symbols.zt_apply_gain_db_inplace_v1(ptr(pcm), pcm.length, gainDb))
+  return pcm
+}
+
+export function rmsNormResidualInplace(
+  x: Float32Array,
+  residual: Float32Array,
+  gamma: Float32Array,
+  rows: number,
+  d: number,
+  eps = 1e-5,
+  y = new Float32Array(rows * d),
+): Float32Array {
+  if (x.length < rows * d || residual.length < rows * d || gamma.length < d || y.length < rows * d) throw new TensorError(Status.invalidArgument)
+  if (rows > 0 && d > 0) check(lib.symbols.zt_rms_norm_residual_v1(ptr(x), ptr(residual), ptr(gamma), ptr(y), rows, d, eps))
+  return y
+}
+
+export function labelSmoothedCrossEntropy(
+  logits: Float32Array,
+  targetIdx: number,
+  smoothing = 0.1,
+  gradOut = new Float32Array(logits.length),
+): { loss: number; grad: Float32Array } {
+  if (logits.length === 0 || targetIdx >= logits.length || gradOut.length < logits.length) throw new TensorError(Status.invalidArgument)
+  const out = new Float32Array(1)
+  check(lib.symbols.zt_label_smoothed_ce_v1(ptr(logits), logits.length, targetIdx, smoothing, ptr(gradOut), ptr(out)))
+  return { loss: out[0]!, grad: gradOut }
 }

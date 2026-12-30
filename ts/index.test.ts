@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'bun:test'
 import {
   alibiSlopes,
+  applyGainDbInplace,
   argmax,
   batchNorm2dInplace,
   bceWithLogitsLossAndGrad,
@@ -13,11 +14,14 @@ import {
   deEmphasisInplace,
   dequantizeRow,
   detectFormat,
+  eluInplace,
   fadeInOutInplace,
   focalLossAndGrad,
   geluApproxInplace,
   geluInplace,
   gradNorm,
+  hardSwishInplace,
+  labelSmoothedCrossEntropy,
   layerNorm,
   leakyReluInplace,
   logSoftmaxInplace,
@@ -28,6 +32,7 @@ import {
   QuantType,
   rmsEnergy,
   rmsNorm,
+  rmsNormResidualInplace,
   sgemm,
   sgemmEx,
   siluInplace,
@@ -111,6 +116,12 @@ describe('zig-tensor Bun FFI', () => {
     expect(q5k.length).toBe(176)
     const dq5k = dequantizeRow(QuantType.q5_k, q5k, 256)
     expect(dq5k[10]!).toBeCloseTo(row256[10]!, 1)
+
+    const q2k = quantizeRow(QuantType.q2_k, row256)
+    expect(q2k.length).toBe(84)
+    const q3k = quantizeRow(QuantType.q3_k, row256)
+    expect(q3k.length).toBe(110)
+    expect(dequantizeRow(QuantType.q3_k, q3k, 256).length).toBe(256)
   })
 
   it('computes cosine similarity, matrix utilities, BatchNorm2d, and audio DSP primitives', () => {
@@ -164,5 +175,13 @@ describe('zig-tensor Bun FFI', () => {
     const fl = focalLossAndGrad(new Float32Array([0, 0]), new Float32Array([1, 0]), -1, 0)
     expect(fl.loss).toBeCloseTo(bce.loss, 5)
     expect(alibiSlopes(4)[0]!).toBeCloseTo(0.25, 5)
+
+    expect(hardSwishInplace(new Float32Array([-3, 0, 3]))[2]!).toBeCloseTo(3, 5)
+    expect(eluInplace(new Float32Array([-1, 2]), 1)[1]!).toBeCloseTo(2, 5)
+    expect(applyGainDbInplace(new Float32Array([1, -0.5]), 6.0206)[0]!).toBeCloseTo(2, 1)
+    const ry = rmsNormResidualInplace(new Float32Array([2, 2, 0, 0]), new Float32Array([1, 2, 0, 0]), new Float32Array([1, 1, 1, 1]), 1, 4, 1e-6)
+    expect(ry[0]!).toBeCloseTo(1.2, 4)
+    const lsce = labelSmoothedCrossEntropy(new Float32Array([0, 0, 0, 0]), 1, 0.1)
+    expect(lsce.loss).toBeCloseTo(Math.log(4), 5)
   })
 })

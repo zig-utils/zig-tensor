@@ -191,10 +191,7 @@ export fn zt_quantize_row_v1(
     if (cols == 0) return .ok;
     const sp = src orelse return .invalid_argument;
     const dp = dst orelse return .invalid_argument;
-    tensor.quant.quantizeRow(qtype, sp[0..cols], dp[0..dst_len]) catch |err| return switch (err) {
-        error.UnsupportedQuantType => .invalid_format,
-        error.InvalidArgument => .invalid_argument,
-    };
+    tensor.quant.quantizeRow(qtype, sp[0..cols], dp[0..dst_len]) catch return .invalid_argument;
     return .ok;
 }
 
@@ -478,6 +475,61 @@ export fn zt_alibi_slopes_v1(n_heads: usize, out: ?[*]f32) Status {
     return .ok;
 }
 
+export fn zt_hard_swish_inplace_v1(x: ?[*]f32, n: usize) Status {
+    if (n == 0) return .ok;
+    const xp = x orelse return .invalid_argument;
+    tensor.tts_ops.hardSwishInplace(xp[0..n]);
+    return .ok;
+}
+
+export fn zt_elu_inplace_v1(x: ?[*]f32, n: usize, alpha: f32) Status {
+    if (n == 0) return .ok;
+    const xp = x orelse return .invalid_argument;
+    tensor.tts_ops.eluInplace(xp[0..n], alpha);
+    return .ok;
+}
+
+export fn zt_apply_gain_db_inplace_v1(pcm: ?[*]f32, n: usize, gain_db: f32) Status {
+    if (n == 0) return .ok;
+    const pp = pcm orelse return .invalid_argument;
+    tensor.spectral.applyGainDbInplace(pp[0..n], gain_db);
+    return .ok;
+}
+
+export fn zt_rms_norm_residual_v1(
+    x: ?[*]f32,
+    residual: ?[*]const f32,
+    gamma: ?[*]const f32,
+    y: ?[*]f32,
+    rows: usize,
+    d: usize,
+    eps: f32,
+) Status {
+    if (rows == 0 or d == 0) return .ok;
+    const xp = x orelse return .invalid_argument;
+    const rp = residual orelse return .invalid_argument;
+    const gp = gamma orelse return .invalid_argument;
+    const yp = y orelse return .invalid_argument;
+    const total = std.math.mul(usize, rows, d) catch return .invalid_argument;
+    tensor.ops.rmsNormResidualInplace(xp[0..total], rp[0..total], gp[0..d], yp[0..total], rows, d, eps);
+    return .ok;
+}
+
+export fn zt_label_smoothed_ce_v1(
+    logits: ?[*]const f32,
+    n: usize,
+    target_idx: usize,
+    smoothing: f32,
+    grad_out: ?[*]f32,
+    out_loss: ?*f32,
+) Status {
+    const ol = out_loss orelse return .invalid_argument;
+    const lp = logits orelse return .invalid_argument;
+    const gp = grad_out orelse return .invalid_argument;
+    ol.* = tensor.autograd.labelSmoothedCrossEntropyLossAndGrad(lp[0..n], target_idx, smoothing, gp[0..n]) catch return .invalid_argument;
+    return .ok;
+}
+
 test "C ABI capabilities, format detection, SGEMM, norms, quant, and DSP" {
     try std.testing.expect(zt_version_v1() >= 100);
     var caps = Capabilities{ .size = @sizeOf(Capabilities), .use_accelerate = 0, .use_metal = 0, .cpu_variant = 0, ._pad0 = 0, .max_workers = 0 };
@@ -626,4 +678,29 @@ test "C ABI capabilities, format detection, SGEMM, norms, quant, and DSP" {
     var slopes: [4]f32 = undefined;
     try std.testing.expectEqual(Status.ok, zt_alibi_slopes_v1(4, &slopes));
     try std.testing.expectApproxEqAbs(@as(f32, 0.25), slopes[0], 1e-5);
+
+    // Wave 5 exports: hardSwish, ELU, applyGainDb, rmsNormResidual, labelSmoothedCE, Q2_K/Q3_K
+    try std.testing.expectEqual(@as(usize, 84), zt_quant_row_bytes_v1(10, 256));
+    try std.testing.expectEqual(@as(usize, 110), zt_quant_row_bytes_v1(11, 256));
+    var hs = [_]f32{ -3.0, 0.0, 3.0 };
+    try std.testing.expectEqual(Status.ok, zt_hard_swish_inplace_v1(&hs, hs.len));
+    try std.testing.expectApproxEqAbs(@as(f32, 3.0), hs[2], 1e-5);
+    var el = [_]f32{ -1.0, 2.0 };
+    try std.testing.expectEqual(Status.ok, zt_elu_inplace_v1(&el, el.len, 1.0));
+    try std.testing.expectApproxEqAbs(@as(f32, 2.0), el[1], 1e-5);
+    var gpcm = [_]f32{ 1.0, -0.5 };
+    try std.testing.expectEqual(Status.ok, zt_apply_gain_db_inplace_v1(&gpcm, gpcm.len, 6.0206));
+    try std.testing.expectApproxEqAbs(@as(f32, 2.0), gpcm[0], 1e-2);
+
+    var rx = [_]f32{ 2.0, 2.0, 0.0, 0.0 };
+    const rres = [_]f32{ 1.0, 2.0, 0.0, 0.0 };
+    var ry: [4]f32 = undefined;
+    try std.testing.expectEqual(Status.ok, zt_rms_norm_residual_v1(&rx, &rres, &gamma, &ry, 1, 4, 1e-6));
+    try std.testing.expectApproxEqAbs(@as(f32, 1.2), ry[0], 1e-4);
+
+    const cel = [_]f32{ 0.0, 0.0, 0.0, 0.0 };
+    var ceg: [4]f32 = undefined;
+    var celoss: f32 = 0.0;
+    try std.testing.expectEqual(Status.ok, zt_label_smoothed_ce_v1(&cel, 4, 1, 0.1, &ceg, &celoss));
+    try std.testing.expectApproxEqAbs(@log(@as(f32, 4.0)), celoss, 1e-5);
 }

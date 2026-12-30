@@ -115,5 +115,26 @@ int main(void) {
   float slopes[4] = {0};
   if (zt_alibi_slopes_v1(4, slopes) != ZT_OK || fabsf(slopes[0] - 0.25f) > 1e-4f) return 41;
 
+  if (zt_quant_row_bytes_v1(ZT_QUANT_Q2_K, 256) != 84) return 42;
+  if (zt_quant_row_bytes_v1(ZT_QUANT_Q3_K, 256) != 110) return 43;
+
+  float hs[3] = {-3.0f, 0.0f, 3.0f};
+  if (zt_hard_swish_inplace_v1(hs, 3) != ZT_OK || fabsf(hs[2] - 3.0f) > 1e-4f) return 44;
+
+  float el[2] = {-1.0f, 2.0f};
+  if (zt_elu_inplace_v1(el, 2, 1.0f) != ZT_OK || fabsf(el[1] - 2.0f) > 1e-4f) return 45;
+
+  float gpcm[2] = {1.0f, -0.5f};
+  if (zt_apply_gain_db_inplace_v1(gpcm, 2, 6.0206f) != ZT_OK || fabsf(gpcm[0] - 2.0f) > 1e-2f) return 46;
+
+  float rx[4] = {2.0f, 2.0f, 0.0f, 0.0f};
+  const float rres[4] = {1.0f, 2.0f, 0.0f, 0.0f};
+  float ry[4] = {0};
+  if (zt_rms_norm_residual_v1(rx, rres, g, ry, 1, 4, 1e-6f) != ZT_OK || fabsf(ry[0] - 1.2f) > 1e-3f) return 47;
+
+  float ceg[4] = {0};
+  float celoss = 0.0f;
+  if (zt_label_smoothed_ce_v1(unif, 4, 1, 0.1f, ceg, &celoss) != ZT_OK || fabsf(celoss - logf(4.0f)) > 1e-4f) return 48;
+
   return 0;
 }

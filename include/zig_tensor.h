@@ -170,6 +170,25 @@ zt_status_t zt_focal_loss_v1(
     float *out_loss);
 zt_status_t zt_alibi_slopes_v1(size_t n_heads, float *out);
 
+zt_status_t zt_hard_swish_inplace_v1(float *x, size_t n);
+zt_status_t zt_elu_inplace_v1(float *x, size_t n, float alpha);
+zt_status_t zt_apply_gain_db_inplace_v1(float *pcm, size_t n, float gain_db);
+zt_status_t zt_rms_norm_residual_v1(
+    float *x,
+    const float *residual,
+    const float *gamma,
+    float *y,
+    size_t rows,
+    size_t d,
+    float eps);
+zt_status_t zt_label_smoothed_ce_v1(
+    const float *logits,
+    size_t n,
+    size_t target_idx,
+    float smoothing,
+    float *grad_out,
+    float *out_loss);
+
 #ifdef __cplusplus
 }
 #endif
