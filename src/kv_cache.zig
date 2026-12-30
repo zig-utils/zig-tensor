@@ -432,3 +432,211 @@ test "SelfKVCache shiftLeft and SelfKVCacheF16 round-trip" {
 
     try std.testing.expectError(error.Overflow, SelfKVCacheF16.init(a, std.math.maxInt(usize), 2, 2));
 }
+
+fn quantizeVecQ8(src: []const f32, dst: []i8) f32 {
+    std.debug.assert(src.len == dst.len);
+    if (src.len == 0) return 0.0;
+    var amax_v: @Vector(VecLen, f32) = @splat(0.0);
+    var i: usize = 0;
+    while (i + VecLen <= src.len) : (i += VecLen) {
+        const vf: @Vector(VecLen, f32) = src[i..][0..VecLen].*;
+        amax_v = @max(amax_v, @abs(vf));
+    }
+    var amax: f32 = @reduce(.Max, amax_v);
+    while (i < src.len) : (i += 1) amax = @max(amax, @abs(src[i]));
+    if (amax == 0.0 or !std.math.isFinite(amax)) {
+        @memset(dst, 0);
+        return 0.0;
+    }
+    const scale = amax / 127.0;
+    const inv_scale = 127.0 / amax;
+    const isv: @Vector(VecLen, f32) = @splat(inv_scale);
+    const lo: @Vector(VecLen, f32) = @splat(-127.0);
+    const hi: @Vector(VecLen, f32) = @splat(127.0);
+    i = 0;
+    while (i + VecLen <= src.len) : (i += VecLen) {
+        const vf: @Vector(VecLen, f32) = src[i..][0..VecLen].*;
+        const qf = @min(hi, @max(lo, @round(vf * isv)));
+        const qi: @Vector(VecLen, i8) = @intFromFloat(qf);
+        dst[i..][0..VecLen].* = qi;
+    }
+    while (i < src.len) : (i += 1) {
+        dst[i] = @intFromFloat(std.math.clamp(@round(src[i] * inv_scale), -127.0, 127.0));
+    }
+    return scale;
+}
+
+fn dequantizeVecQ8(src: []const i8, scale: f32, dst: []f32) void {
+    std.debug.assert(src.len == dst.len);
+    const sv: @Vector(VecLen, f32) = @splat(scale);
+    var i: usize = 0;
+    while (i + VecLen <= src.len) : (i += VecLen) {
+        const qi: @Vector(VecLen, i8) = src[i..][0..VecLen].*;
+        const qf: @Vector(VecLen, f32) = @floatFromInt(qi);
+        dst[i..][0..VecLen].* = qf * sv;
+    }
+    while (i < src.len) : (i += 1) dst[i] = @as(f32, @floatFromInt(src[i])) * scale;
+}
+
+/// Ultra-compact INT8 per-token symmetric quantized self-attention KV-cache (~4x lower RAM than FP32,
+/// ~2x lower than FP16) for long-context decoding on memory-constrained hosts.
+pub const SelfKVCacheQ8 = struct {
+    n_layers: usize,
+    max_ctx: usize,
+    d_model: usize,
+    len: usize = 0,
+    k_q: []i8,
+    v_q: []i8,
+    k_scale: []f32,
+    v_scale: []f32,
+
+    pub fn init(allocator: std.mem.Allocator, n_layers: usize, max_ctx: usize, d_model: usize) !SelfKVCacheQ8 {
+        const total = try checkedTotal(n_layers, max_ctx, d_model);
+        const total_slots = std.math.mul(usize, n_layers, max_ctx) catch return error.Overflow;
+        const k_q = try allocator.alloc(i8, total);
+        errdefer allocator.free(k_q);
+        const v_q = try allocator.alloc(i8, total);
+        errdefer allocator.free(v_q);
+        const k_scale = try allocator.alloc(f32, total_slots);
+        errdefer allocator.free(k_scale);
+        const v_scale = try allocator.alloc(f32, total_slots);
+        return .{
+            .n_layers = n_layers,
+            .max_ctx = max_ctx,
+            .d_model = d_model,
+            .k_q = k_q,
+            .v_q = v_q,
+            .k_scale = k_scale,
+            .v_scale = v_scale,
+        };
+    }
+
+    pub fn deinit(self: *SelfKVCacheQ8, allocator: std.mem.Allocator) void {
+        allocator.free(self.k_q);
+        allocator.free(self.v_q);
+        allocator.free(self.k_scale);
+        allocator.free(self.v_scale);
+        self.* = undefined;
+    }
+
+    pub fn reset(self: *SelfKVCacheQ8) void {
+        self.len = 0;
+    }
+
+    pub fn remaining(self: *const SelfKVCacheQ8) usize {
+        return self.max_ctx - @min(self.len, self.max_ctx);
+    }
+
+    pub fn isFull(self: *const SelfKVCacheQ8) bool {
+        return self.len >= self.max_ctx;
+    }
+
+    pub fn advance(self: *SelfKVCacheQ8, count: usize) !void {
+        if (count > self.remaining()) return error.CapacityExceeded;
+        self.len += count;
+    }
+
+    pub fn truncate(self: *SelfKVCacheQ8, new_len: usize) void {
+        self.len = @min(self.len, new_len);
+    }
+
+    pub fn shiftLeft(self: *SelfKVCacheQ8, drop_count: usize) void {
+        if (drop_count == 0) return;
+        if (drop_count >= self.len) {
+            self.len = 0;
+            return;
+        }
+        const keep = self.len - drop_count;
+        const keep_elems = keep * self.d_model;
+        const drop_elems = drop_count * self.d_model;
+        const stride = self.max_ctx * self.d_model;
+        for (0..self.n_layers) |l| {
+            const base = l * stride;
+            std.mem.copyForwards(i8, self.k_q[base .. base + keep_elems], self.k_q[base + drop_elems .. base + drop_elems + keep_elems]);
+            std.mem.copyForwards(i8, self.v_q[base .. base + keep_elems], self.v_q[base + drop_elems .. base + drop_elems + keep_elems]);
+            const sbase = l * self.max_ctx;
+            std.mem.copyForwards(f32, self.k_scale[sbase .. sbase + keep], self.k_scale[sbase + drop_count .. sbase + drop_count + keep]);
+            std.mem.copyForwards(f32, self.v_scale[sbase .. sbase + keep], self.v_scale[sbase + drop_count .. sbase + drop_count + keep]);
+        }
+        self.len = keep;
+    }
+
+    pub fn copyPrefixFrom(self: *SelfKVCacheQ8, src: *const SelfKVCacheQ8) void {
+        std.debug.assert(self.n_layers == src.n_layers and self.d_model == src.d_model and src.len <= self.max_ctx);
+        const active_elems = src.len * self.d_model;
+        const dst_stride = self.max_ctx * self.d_model;
+        const src_stride = src.max_ctx * src.d_model;
+        for (0..self.n_layers) |l| {
+            @memcpy(self.k_q[l * dst_stride .. l * dst_stride + active_elems], src.k_q[l * src_stride .. l * src_stride + active_elems]);
+            @memcpy(self.v_q[l * dst_stride .. l * dst_stride + active_elems], src.v_q[l * src_stride .. l * src_stride + active_elems]);
+            @memcpy(self.k_scale[l * self.max_ctx .. l * self.max_ctx + src.len], src.k_scale[l * src.max_ctx .. l * src.max_ctx + src.len]);
+            @memcpy(self.v_scale[l * self.max_ctx .. l * self.max_ctx + src.len], src.v_scale[l * src.max_ctx .. l * src.max_ctx + src.len]);
+        }
+        self.len = src.len;
+    }
+
+    pub fn memoryBytes(self: *const SelfKVCacheQ8) usize {
+        return self.k_q.len + self.v_q.len + (self.k_scale.len + self.v_scale.len) * @sizeOf(f32);
+    }
+
+    pub fn writeStepF32(self: *SelfKVCacheQ8, layer: usize, pos: usize, k_f32: []const f32, v_f32: []const f32) void {
+        const slot = layer * self.max_ctx + pos;
+        const off = slot * self.d_model;
+        self.k_scale[slot] = quantizeVecQ8(k_f32[0..self.d_model], self.k_q[off .. off + self.d_model]);
+        self.v_scale[slot] = quantizeVecQ8(v_f32[0..self.d_model], self.v_q[off .. off + self.d_model]);
+    }
+
+    pub fn readPrefixF32(self: *const SelfKVCacheQ8, layer: usize, seq_len: usize, k_out: []f32, v_out: []f32) void {
+        const slot_base = layer * self.max_ctx;
+        for (0..seq_len) |pos| {
+            const slot = slot_base + pos;
+            const src_off = slot * self.d_model;
+            const dst_off = pos * self.d_model;
+            dequantizeVecQ8(self.k_q[src_off .. src_off + self.d_model], self.k_scale[slot], k_out[dst_off .. dst_off + self.d_model]);
+            dequantizeVecQ8(self.v_q[src_off .. src_off + self.d_model], self.v_scale[slot], v_out[dst_off .. dst_off + self.d_model]);
+        }
+    }
+};
+
+test "SelfKVCacheQ8 quantize/dequantize, shiftLeft, copyPrefixFrom, and memory savings" {
+    const a = std.testing.allocator;
+    var q8c = try SelfKVCacheQ8.init(a, 2, 16, 64);
+    defer q8c.deinit(a);
+    var f32c = try SelfKVCache.init(a, 2, 16, 64);
+    defer f32c.deinit(a);
+    try std.testing.expect(q8c.memoryBytes() * 3 < f32c.memoryBytes());
+
+    var k0: [64]f32 = undefined;
+    var v0: [64]f32 = undefined;
+    var k1: [64]f32 = undefined;
+    var v1: [64]f32 = undefined;
+    for (0..64) |i| {
+        const x = @as(f32, @floatFromInt(@as(i32, @intCast(i)) - 32)) * 0.05;
+        k0[i] = x;
+        v0[i] = -x * 0.5;
+        k1[i] = x * 1.2 + 0.3;
+        v1[i] = x * 0.25 - 0.8;
+    }
+    q8c.writeStepF32(1, 0, &k0, &v0);
+    q8c.writeStepF32(1, 1, &k1, &v1);
+    try q8c.advance(2);
+
+    var copy = try SelfKVCacheQ8.init(a, 2, 16, 64);
+    defer copy.deinit(a);
+    copy.copyPrefixFrom(&q8c);
+
+    var ko: [128]f32 = undefined;
+    var vo: [128]f32 = undefined;
+    copy.readPrefixF32(1, 2, &ko, &vo);
+    for (0..64) |i| {
+        try std.testing.expectApproxEqAbs(k0[i], ko[i], 0.02);
+        try std.testing.expectApproxEqAbs(v0[i], vo[i], 0.02);
+        try std.testing.expectApproxEqAbs(k1[i], ko[64 + i], 0.03);
+        try std.testing.expectApproxEqAbs(v1[i], vo[64 + i], 0.02);
+    }
+
+    copy.shiftLeft(1);
+    try std.testing.expectEqual(@as(usize, 1), copy.len);
+    copy.readPrefixF32(1, 1, ko[0..64], vo[0..64]);
+    for (0..64) |i| try std.testing.expectApproxEqAbs(k1[i], ko[i], 0.03);
+}
