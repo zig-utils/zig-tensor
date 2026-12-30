@@ -2426,3 +2426,106 @@ test "flashAttentionF16Kv, fused residual norms, and batched row softmax" {
     try std.testing.expectApproxEqAbs(@as(f32, 1.0), rows_sm[0] + rows_sm[1] + rows_sm[2], 1e-5);
     try std.testing.expectApproxEqAbs(@log(rows_sm[4]), rows_lsm[4], 1e-5);
 }
+
+/// SIMD row-wise L2 unit normalization in-place on `[rows, d]`:
+/// `x[r, :] /= max(||x[r, :]||_2, eps)` (CLIP / speaker embeddings / cosine retrieval).
+pub fn l2NormalizeRowsInplace(x: []f32, rows: usize, d: usize, eps: f32) void {
+    if (rows == 0 or d == 0) return;
+    std.debug.assert(x.len >= rows * d);
+    const min_norm: f64 = @max(@as(f64, eps), 1e-12);
+    for (0..rows) |r| {
+        const row = x[r * d .. (r + 1) * d];
+        var sq_v: @Vector(4, f64) = @splat(0.0);
+        var i: usize = 0;
+        while (i + 4 <= d) : (i += 4) {
+            const dv: @Vector(4, f64) = @as(@Vector(4, f32), row[i..][0..4].*);
+            sq_v = @mulAdd(@Vector(4, f64), dv, dv, sq_v);
+        }
+        var sq: f64 = @reduce(.Add, sq_v);
+        while (i < d) : (i += 1) {
+            const dv: f64 = row[i];
+            sq += dv * dv;
+        }
+        const inv: f32 = @floatCast(1.0 / @max(@sqrt(sq), min_norm));
+        scaleInplace(row, inv);
+    }
+}
+
+/// Zero-allocation online-softmax Scaled Dot-Product Attention with optional arbitrary additive
+/// mask/bias `attn_bias_opt` (`[q_len, k_len]`, e.g. ALiBi slopes or `-inf` padding masks):
+/// `out = softmax((Q @ K^T) / sqrt(d_k) + attn_bias) @ V`.
+pub fn scaledDotProductAttention(
+    q: []const f32,
+    k: []const f32,
+    v: []const f32,
+    attn_bias_opt: ?[]const f32,
+    out: []f32,
+    q_len: usize,
+    k_len: usize,
+    d_k: usize,
+    d_v: usize,
+) void {
+    if (q_len == 0 or k_len == 0 or d_k == 0 or d_v == 0) return;
+    std.debug.assert(q.len >= q_len * d_k and k.len >= k_len * d_k and v.len >= k_len * d_v and out.len >= q_len * d_v);
+    if (attn_bias_opt) |ab| std.debug.assert(ab.len >= q_len * k_len);
+
+    const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(d_k)));
+    for (0..q_len) |i| {
+        const qi = q[i * d_k .. (i + 1) * d_k];
+        const oi = out[i * d_v .. (i + 1) * d_v];
+        @memset(oi, 0.0);
+
+        var m_i: f32 = -math.inf(f32);
+        var l_i: f32 = 0.0;
+        for (0..k_len) |j| {
+            const kj = k[j * d_k .. (j + 1) * d_k];
+            const vj = v[j * d_v .. (j + 1) * d_v];
+            var s = simdDot(qi, kj) * scale;
+            if (attn_bias_opt) |ab| s += ab[i * k_len + j];
+            if (!math.isFinite(s)) continue;
+            const m_new = @max(m_i, s);
+            const alpha = if (math.isFinite(m_i)) @exp(m_i - m_new) else 0.0;
+            const p = @exp(s - m_new);
+            if (alpha != 1.0) scaleInplace(oi, alpha);
+            axpyInplace(oi, p, vj);
+            l_i = l_i * alpha + p;
+            m_i = m_new;
+        }
+        if (l_i > 0.0) scaleInplace(oi, 1.0 / l_i);
+    }
+}
+
+test "l2NormalizeRowsInplace, scaledDotProductAttention with bias, and MT norms" {
+    var vecs = [_]f32{ 3, 4, 0, 0, 0, 0, 0, 0, 5, 12 }; // 2 rows of 5
+    l2NormalizeRowsInplace(&vecs, 2, 5, 1e-12);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.6), vecs[0], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.8), vecs[1], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 5.0 / 13.0), vecs[8], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 12.0 / 13.0), vecs[9], 1e-5);
+
+    // SDPA with -inf mask on key 1 forces 100% weight onto key 0
+    const q = [_]f32{ 1, 0, 0, 1 }; // [2, 2]
+    const k = [_]f32{ 1, 0, 0, 1 }; // [2, 2]
+    const v = [_]f32{ 10, 20, 30, 40 }; // [2, 2]
+    const bias = [_]f32{ 0.0, -math.inf(f32), -math.inf(f32), 0.0 };
+    var out: [4]f32 = undefined;
+    scaledDotProductAttention(&q, &k, &v, &bias, &out, 2, 2, 2, 2);
+    try std.testing.expectApproxEqAbs(@as(f32, 10.0), out[0], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 20.0), out[1], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 30.0), out[2], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 40.0), out[3], 1e-5);
+
+    // MT RMSNorm & LayerNorm match single-threaded versions on 64x16
+    var big_x: [64 * 16]f32 = undefined;
+    for (&big_x, 0..) |*el, i| el.* = @as(f32, @floatFromInt(@as(i32, @intCast(i % 17)) - 8)) * 0.25;
+    const g: [16]f32 = @splat(1.0);
+    const b: [16]f32 = @splat(0.0);
+    var y_st: [64 * 16]f32 = undefined;
+    var y_mt: [64 * 16]f32 = undefined;
+    rmsNorm(&big_x, &g, &y_st, 64, 16, 1e-5);
+    rmsNormMT(&big_x, &g, &y_mt, 64, 16, 1e-5, 2);
+    for (y_st, y_mt) |a_v, b_v| try std.testing.expectApproxEqAbs(a_v, b_v, 1e-5);
+    layerNorm(&big_x, &g, &b, &y_st, 64, 16, 1e-5);
+    layerNormMT(&big_x, &g, &b, &y_mt, 64, 16, 1e-5, 2);
+    for (y_st, y_mt) |a_v, b_v| try std.testing.expectApproxEqAbs(a_v, b_v, 1e-5);
+}
