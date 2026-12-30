@@ -150,7 +150,7 @@ pub fn main(init: std.process.Init) !void {
             if ((std.mem.eql(u8, args[ai], "--type") or std.mem.eql(u8, args[ai], "-t")) and ai + 1 < args.len) {
                 ai += 1;
                 target_qtype = parseQuantArg(args[ai]) catch {
-                    try out.print("unsupported --type '{s}' (use q8_0, q6_k, q5_k, q5_1, q5_0, q4_k, q4_1, q4_0, f16, bf16, f32)\n", .{args[ai]});
+                    try out.print("unsupported --type '{s}' (use q8_0, q6_k, q5_k, q5_1, q5_0, q4_k, q4_1, q4_0, q3_k, q2_k, f16, bf16, f32)\n", .{args[ai]});
                     try out.flush();
                     return error.UnsupportedQuantType;
                 };
@@ -425,6 +425,66 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
+    if (std.mem.eql(u8, cmd, "stats") and args.len >= 3) {
+        const path = args[2];
+        const bytes = try readModelFile(io, arena, path);
+        const fmt = tensor.formats.ggml.detectFormat(bytes);
+        var buckets = std.EnumArray(tensor.QuantType, DtypeBucket).initFill(.{});
+        var total_params: u64 = 0;
+        var total_tensor_bytes: u64 = 0;
+        var total_tensors: usize = 0;
+
+        switch (fmt) {
+            .safetensors => {
+                var parsed = try tensor.formats.safetensors.parseHeader(arena, bytes);
+                defer parsed.deinit(arena);
+                var it = parsed.entries.iterator();
+                while (it.next()) |kv| {
+                    const e = kv.value_ptr.*;
+                    const b = buckets.getPtr(e.dtype);
+                    b.tensors += 1;
+                    b.params += e.numel();
+                    b.bytes += e.byteLen();
+                    total_tensors += 1;
+                    total_params += e.numel();
+                    total_tensor_bytes += e.byteLen();
+                }
+            },
+            .gguf => {
+                var parsed = try tensor.formats.gguf.parse(arena, bytes);
+                defer parsed.deinit();
+                var it = parsed.tensors.iterator();
+                while (it.next()) |kv| {
+                    const t = kv.value_ptr.*;
+                    const b = buckets.getPtr(t.qtype);
+                    b.tensors += 1;
+                    b.params += t.numel();
+                    b.bytes += t.byte_len;
+                    total_tensors += 1;
+                    total_params += t.numel();
+                    total_tensor_bytes += t.byte_len;
+                }
+            },
+            else => return error.InvalidModel,
+        }
+
+        const avg_bpp: f64 = if (total_params > 0)
+            (@as(f64, @floatFromInt(total_tensor_bytes)) * 8.0) / @as(f64, @floatFromInt(total_params))
+        else
+            0.0;
+        try out.print("model: {s} ({s})\ntensors: {d}, params: {d}, payload: {d} bytes ({d:.2} bits/param)\n", .{
+            path, @tagName(fmt), total_tensors, total_params, total_tensor_bytes, avg_bpp,
+        });
+        inline for (std.enums.values(tensor.QuantType)) |qt| {
+            const b = buckets.get(qt);
+            if (b.tensors > 0) {
+                try out.print("  {s}: {d} tensors, {d} params, {d} bytes\n", .{ @tagName(qt), b.tensors, b.params, b.bytes });
+            }
+        }
+        try out.flush();
+        return;
+    }
+
     try printUsage(out);
     try out.flush();
 }
@@ -526,17 +586,24 @@ fn computeTensorDiff(a: []const f32, b: []const f32) TensorDiff {
     };
 }
 
+const DtypeBucket = struct {
+    tensors: usize = 0,
+    params: u64 = 0,
+    bytes: u64 = 0,
+};
+
 fn printUsage(out: anytype) !void {
     try out.print(
         \\usage: zig-tensor <command> [options]
         \\  info
         \\  inspect <model> [--tensors|-v] [--json]
+        \\  stats <model>
         \\  validate <model>
         \\  diff <model_a> <model_b>
         \\  convert <in.gguf|in.safetensors|in.npy> <out.safetensors> [--dtype f32|f16|bf16]
         \\  export-npy <in.safetensors|in.gguf> <tensor_name> <out.npy>
         \\  wav-info <audio.wav> [--json]
-        \\  quantize <in.safetensors|in.gguf> <out.gguf> [--type q8_0|q6_k|q5_k|q5_1|q5_0|q4_k|q4_1|q4_0|f16|bf16|f32]
+        \\  quantize <in.safetensors|in.gguf> <out.gguf> [--type q8_0|q6_k|q5_k|q5_1|q5_0|q4_k|q4_1|q4_0|q3_k|q2_k|f16|bf16|f32]
         \\
     , .{});
 }
@@ -656,7 +723,7 @@ fn quantizeTensorPayload(
     const cols = ne[0];
     const rows = if (cols > 0) f32_vals.len / cols else 0;
     const qtype: tensor.QuantType = switch (target_qtype) {
-        .q8_0, .q6_k, .q5_k, .q5_1, .q5_0, .q4_k, .q4_1, .q4_0 => if (shouldBlockQuantize(name, ne.len, cols, target_qtype)) target_qtype else .f32,
+        .q8_0, .q6_k, .q5_k, .q5_1, .q5_0, .q4_k, .q4_1, .q4_0, .q3_k, .q2_k => if (shouldBlockQuantize(name, ne.len, cols, target_qtype)) target_qtype else .f32,
         .f16, .bf16 => if (ne.len >= 2) target_qtype else .f32,
         else => .f32,
     };
@@ -682,6 +749,8 @@ fn parseQuantArg(s: []const u8) !tensor.QuantType {
     if (std.mem.eql(u8, s, "q4_k") or std.mem.eql(u8, s, "q4k") or std.mem.eql(u8, s, "q4_k_m")) return .q4_k;
     if (std.mem.eql(u8, s, "q4_1")) return .q4_1;
     if (std.mem.eql(u8, s, "q4_0") or std.mem.eql(u8, s, "q4")) return .q4_0;
+    if (std.mem.eql(u8, s, "q3_k") or std.mem.eql(u8, s, "q3k") or std.mem.eql(u8, s, "q3_k_m")) return .q3_k;
+    if (std.mem.eql(u8, s, "q2_k") or std.mem.eql(u8, s, "q2k")) return .q2_k;
     if (std.mem.eql(u8, s, "f16")) return .f16;
     if (std.mem.eql(u8, s, "bf16")) return .bf16;
     if (std.mem.eql(u8, s, "f32")) return .f32;
@@ -697,6 +766,8 @@ test "parseQuantArg, shouldBlockQuantize, ValidateStats, computeTensorDiff, and 
     try std.testing.expectEqual(tensor.QuantType.q4_k, try parseQuantArg("q4_k_m"));
     try std.testing.expectEqual(tensor.QuantType.q4_1, try parseQuantArg("q4_1"));
     try std.testing.expectEqual(tensor.QuantType.q4_0, try parseQuantArg("q4_0"));
+    try std.testing.expectEqual(tensor.QuantType.q3_k, try parseQuantArg("q3_k_m"));
+    try std.testing.expectEqual(tensor.QuantType.q2_k, try parseQuantArg("q2_k"));
     try std.testing.expectEqual(tensor.QuantType.bf16, try parseQuantArg("bf16"));
     try std.testing.expectError(error.UnsupportedQuantType, parseQuantArg("nope"));
     try std.testing.expectEqual(tensor.QuantType.f16, try parseDenseDtypeArg("f16"));
