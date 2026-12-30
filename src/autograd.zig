@@ -811,3 +811,85 @@ test "labelSmoothedCrossEntropy, cosineEmbeddingLoss finite differences, and pol
     try std.testing.expectApproxEqAbs(@as(f32, 0.025), polyLrSchedule(5, 10, 2.0, 0.1, 0.0), 1e-6);
     try std.testing.expectApproxEqAbs(@as(f32, 0.0), polyLrSchedule(10, 10, 2.0, 0.1, 0.0), 1e-6);
 }
+
+pub const AdaGradConfig = struct {
+    lr: f32 = 1e-2,
+    eps: f32 = 1e-10,
+    weight_decay: f32 = 0.0,
+    grad_clip: f32 = 0.0,
+};
+
+pub const AdaGrad = struct {
+    sum_sq: []f32,
+    cfg: AdaGradConfig,
+
+    pub fn init(allocator: std.mem.Allocator, num_params: usize, cfg: AdaGradConfig) !AdaGrad {
+        const sum_sq = try allocator.alloc(f32, num_params);
+        @memset(sum_sq, 0.0);
+        return .{ .sum_sq = sum_sq, .cfg = cfg };
+    }
+
+    pub fn deinit(self: *AdaGrad, allocator: std.mem.Allocator) void {
+        allocator.free(self.sum_sq);
+        self.* = undefined;
+    }
+
+    pub fn reset(self: *AdaGrad) void {
+        @memset(self.sum_sq, 0.0);
+    }
+
+    pub fn step(self: *AdaGrad, params: []f32, grads: []f32) void {
+        std.debug.assert(params.len == self.sum_sq.len and grads.len == params.len);
+        if (self.cfg.grad_clip > 0.0) clipGradNorm(grads, self.cfg.grad_clip);
+        const lr = self.cfg.lr;
+        const eps = self.cfg.eps;
+        const wd = self.cfg.weight_decay;
+        for (0..params.len) |i| {
+            const g_raw = grads[i];
+            if (!math.isFinite(g_raw)) continue;
+            const g = g_raw + wd * params[i];
+            self.sum_sq[i] += g * g;
+            params[i] -= lr * g / (@sqrt(self.sum_sq[i]) + eps);
+        }
+    }
+};
+
+/// SIMD Exponential Moving Average weight update (diffusion / flow-matching / TTS checkpoints):
+/// `ema_params[i] = decay * ema_params[i] + (1 - decay) * model_params[i]`.
+pub fn emaUpdateInplace(ema_params: []f32, model_params: []const f32, decay: f32) void {
+    std.debug.assert(ema_params.len == model_params.len);
+    const d_v: Vec = @splat(decay);
+    const om_d: f32 = 1.0 - decay;
+    const omd_v: Vec = @splat(om_d);
+    var i: usize = 0;
+    while (i + VecLen <= ema_params.len) : (i += VecLen) {
+        const ev: Vec = ema_params[i..][0..VecLen].*;
+        const mv: Vec = model_params[i..][0..VecLen].*;
+        ema_params[i..][0..VecLen].* = @mulAdd(Vec, d_v, ev, omd_v * mv);
+    }
+    while (i < ema_params.len) : (i += 1) {
+        ema_params[i] = decay * ema_params[i] + om_d * model_params[i];
+    }
+}
+
+test "AdaGrad convergence and emaUpdateInplace" {
+    const a = std.testing.allocator;
+    var p = [_]f32{ 3.0, -2.0 };
+    const t = [_]f32{ 0.5, 1.5 };
+    var g: [2]f32 = undefined;
+    var opt = try AdaGrad.init(a, 2, .{ .lr = 0.5 });
+    defer opt.deinit(a);
+    for (0..120) |_| {
+        _ = mseLossAndGrad(&p, &t, &g);
+        opt.step(&p, &g);
+    }
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), p[0], 1e-2);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.5), p[1], 1e-2);
+    opt.reset();
+
+    var ema = [_]f32{ 1, 2, 3, 4, 5 };
+    const model = [_]f32{ 5, 6, 7, 8, 9 };
+    emaUpdateInplace(&ema, &model, 0.75);
+    try std.testing.expectApproxEqAbs(@as(f32, 2.0), ema[0], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 6.0), ema[4], 1e-5);
+}
