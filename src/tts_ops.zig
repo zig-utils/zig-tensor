@@ -367,6 +367,69 @@ pub fn siluInplace(x: []f32) void {
     }
 }
 
+/// SIMD HardSigmoid in-place (MobileNetV3 / PaddleOCR PP-OCRv4): `clamp(x + 3, 0, 6) / 6`.
+pub fn hardSigmoidInplace(x: []f32) void {
+    const zero: Vec = @splat(0.0);
+    const three: Vec = @splat(3.0);
+    const six: Vec = @splat(6.0);
+    const inv6: Vec = @splat(1.0 / 6.0);
+    var i: usize = 0;
+    while (i + VecLen <= x.len) : (i += VecLen) {
+        const xv: Vec = x[i..][0..VecLen].*;
+        x[i..][0..VecLen].* = @min(six, @max(zero, xv + three)) * inv6;
+    }
+    while (i < x.len) : (i += 1) {
+        x[i] = math.clamp(x[i] + 3.0, 0.0, 6.0) * (1.0 / 6.0);
+    }
+}
+
+/// SIMD HardSwish in-place (MobileNetV3 / PaddleOCR PP-OCRv4): `x * clamp(x + 3, 0, 6) / 6`.
+pub fn hardSwishInplace(x: []f32) void {
+    const zero: Vec = @splat(0.0);
+    const three: Vec = @splat(3.0);
+    const six: Vec = @splat(6.0);
+    const inv6: Vec = @splat(1.0 / 6.0);
+    var i: usize = 0;
+    while (i + VecLen <= x.len) : (i += VecLen) {
+        const xv: Vec = x[i..][0..VecLen].*;
+        x[i..][0..VecLen].* = xv * @min(six, @max(zero, xv + three)) * inv6;
+    }
+    while (i < x.len) : (i += 1) {
+        x[i] = x[i] * math.clamp(x[i] + 3.0, 0.0, 6.0) * (1.0 / 6.0);
+    }
+}
+
+/// SIMD Exponential Linear Unit (ELU) in-place: `x >= 0 ? x : alpha * (exp(x) - 1)`.
+pub fn eluInplace(x: []f32, alpha: f32) void {
+    const zero: Vec = @splat(0.0);
+    const one: Vec = @splat(1.0);
+    const lo: Vec = @splat(-80.0);
+    const av: Vec = @splat(alpha);
+    var i: usize = 0;
+    while (i + VecLen <= x.len) : (i += VecLen) {
+        const xv: Vec = x[i..][0..VecLen].*;
+        const neg = av * (@exp(@min(zero, @max(lo, xv))) - one);
+        x[i..][0..VecLen].* = @select(f32, xv >= zero, xv, neg);
+    }
+    while (i < x.len) : (i += 1) {
+        if (x[i] < 0.0) x[i] = alpha * (@exp(@max(x[i], -80.0)) - 1.0);
+    }
+}
+
+/// SIMD QuickGELU in-place (CLIP / OpenAI): `x * sigmoid(1.702 * x)`.
+pub fn geluQuickInplace(x: []f32) void {
+    const k: Vec = @splat(1.702);
+    var i: usize = 0;
+    while (i + VecLen <= x.len) : (i += VecLen) {
+        const xv: Vec = x[i..][0..VecLen].*;
+        x[i..][0..VecLen].* = xv * sigmoidVec(xv * k);
+    }
+    while (i < x.len) : (i += 1) {
+        const sig = 1.0 / (1.0 + @exp(-math.clamp(1.702 * x[i], -80.0, 80.0)));
+        x[i] = x[i] * sig;
+    }
+}
+
 /// Monotonic duration expansion (channels-first `[dim, t_phon]` -> `[dim, t_frame]`).
 /// Returns total `t_frame`.
 pub fn lengthRegulate(
@@ -723,4 +786,28 @@ test "monotonicAlignmentSearch, alibiSlopes, and sinusoidalPositionalEncoding" {
     try std.testing.expectApproxEqAbs(@as(f32, 1.0), pe[1], 1e-6);
     try std.testing.expectApproxEqAbs(@as(f32, @sin(@as(f32, 1.0))), pe[6], 1e-5);
     try std.testing.expectApproxEqAbs(@as(f32, @cos(@as(f32, 1.0))), pe[7], 1e-5);
+
+    // HardSigmoid, HardSwish, ELU, QuickGELU across SIMD + tail lanes
+    const base = [_]f32{ -4.0, -3.0, -1.5, 0.0, 1.5, 3.0, 4.0, -0.5, 2.0 };
+    var hs = base;
+    hardSigmoidInplace(&hs);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), hs[0], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), hs[3], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), hs[6], 1e-6);
+
+    var hsw = base;
+    hardSwishInplace(&hsw);
+    for (base, hs, hsw) |x, s, y| try std.testing.expectApproxEqAbs(x * s, y, 1e-5);
+
+    var el = base;
+    eluInplace(&el, 1.0);
+    try std.testing.expectApproxEqAbs(@exp(@as(f32, -1.5)) - 1.0, el[2], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 4.0), el[6], 1e-6);
+
+    var gq = base;
+    geluQuickInplace(&gq);
+    for (base, gq) |x, y| {
+        const want = x / (1.0 + @exp(-math.clamp(1.702 * x, -80.0, 80.0)));
+        try std.testing.expectApproxEqAbs(want, y, 1e-5);
+    }
 }
