@@ -133,6 +133,23 @@ const symbols = {
     args: [FFIType.ptr, FFIType.u64, FFIType.u64, FFIType.u32, FFIType.ptr, FFIType.u64, FFIType.ptr],
     returns: FFIType.i32,
   },
+  zt_backend_kind_v1: { args: [], returns: FFIType.u8 },
+  zt_group_norm_2d_inplace_v1: {
+    args: [FFIType.ptr, FFIType.u64, FFIType.u64, FFIType.u64, FFIType.ptr, FFIType.ptr, FFIType.f32],
+    returns: FFIType.i32,
+  },
+  zt_resize_bicubic_2d_v1: {
+    args: [FFIType.ptr, FFIType.u64, FFIType.u64, FFIType.u64, FFIType.u64, FFIType.u64, FFIType.u8, FFIType.ptr],
+    returns: FFIType.i32,
+  },
+  zt_global_avg_pool_2d_v1: {
+    args: [FFIType.ptr, FFIType.u64, FFIType.u64, FFIType.u64, FFIType.ptr],
+    returns: FFIType.i32,
+  },
+  zt_linear_backward_v1: {
+    args: [FFIType.ptr, FFIType.ptr, FFIType.ptr, FFIType.u64, FFIType.u64, FFIType.u64, FFIType.ptr, FFIType.ptr, FFIType.ptr],
+    returns: FFIType.i32,
+  },
 } as const
 
 function load() {
@@ -524,4 +541,46 @@ export function ctcGreedyDecode(logProbs: Float32Array, timeSteps: number, vocab
     check(lib.symbols.zt_ctc_greedy_decode_v1(ptr(logProbs), timeSteps, vocabSize, blankId, ptr(buf), buf.length, ptr(outLen)))
   }
   return buf.slice(0, Number(outLen[0]!))
+}
+
+export type BackendKind = 'cpu-simd' | 'apple-accelerate' | 'apple-metal' | 'vulkan' | 'cuda'
+
+export function backendKind(): BackendKind {
+  const names: BackendKind[] = ['cpu-simd', 'apple-accelerate', 'apple-metal', 'vulkan', 'cuda']
+  return names[lib.symbols.zt_backend_kind_v1()] ?? 'cpu-simd'
+}
+
+export function groupNorm2dInplace(
+  x: Float32Array,
+  channels: number,
+  spatial: number,
+  numGroups: number,
+  gamma: Float32Array | null = null,
+  beta: Float32Array | null = null,
+  eps = 1e-5,
+): Float32Array {
+  if (x.length < channels * spatial) throw new TensorError(Status.invalidArgument)
+  check(lib.symbols.zt_group_norm_2d_inplace_v1(ptr(x), channels, spatial, numGroups, gamma ? ptr(gamma) : null, beta ? ptr(beta) : null, eps))
+  return x
+}
+
+export function resizeBicubic2d(
+  input: Float32Array,
+  channels: number,
+  hIn: number,
+  wIn: number,
+  hOut: number,
+  wOut: number,
+  alignCorners = false,
+  out = new Float32Array(channels * hOut * wOut),
+): Float32Array {
+  if (input.length < channels * hIn * wIn || out.length < channels * hOut * wOut) throw new TensorError(Status.invalidArgument)
+  check(lib.symbols.zt_resize_bicubic_2d_v1(ptr(input), channels, hIn, wIn, hOut, wOut, alignCorners ? 1 : 0, ptr(out)))
+  return out
+}
+
+export function globalAvgPool2d(input: Float32Array, channels: number, h: number, w: number, out = new Float32Array(channels)): Float32Array {
+  if (input.length < channels * h * w || out.length < channels) throw new TensorError(Status.invalidArgument)
+  check(lib.symbols.zt_global_avg_pool_2d_v1(ptr(input), channels, h, w, ptr(out)))
+  return out
 }

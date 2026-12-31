@@ -208,6 +208,41 @@ zt_status_t zt_ctc_greedy_decode_v1(
     size_t out_cap,
     size_t *out_len);
 
+uint8_t zt_backend_kind_v1(void);
+zt_status_t zt_group_norm_2d_inplace_v1(
+    float *x,
+    size_t channels,
+    size_t spatial,
+    size_t num_groups,
+    const float *gamma,
+    const float *beta,
+    float eps);
+zt_status_t zt_resize_bicubic_2d_v1(
+    const float *input,
+    size_t channels,
+    size_t h_in,
+    size_t w_in,
+    size_t h_out,
+    size_t w_out,
+    uint8_t align_corners,
+    float *out);
+zt_status_t zt_global_avg_pool_2d_v1(
+    const float *input,
+    size_t channels,
+    size_t h,
+    size_t w,
+    float *out);
+zt_status_t zt_linear_backward_v1(
+    const float *input,
+    const float *weight,
+    const float *grad_out,
+    size_t batch,
+    size_t in_features,
+    size_t out_features,
+    float *grad_input,
+    float *grad_weight,
+    float *grad_bias);
+
 #ifdef __cplusplus
 }
 #endif

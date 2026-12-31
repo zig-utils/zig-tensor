@@ -12,6 +12,7 @@ pub const use_accelerate: bool = build_options.use_accelerate;
 pub const use_metal: bool = build_options.use_metal;
 
 pub const cpu = @import("cpu.zig");
+pub const backend = @import("backend.zig");
 pub const thread_pool = @import("thread_pool.zig");
 pub const quant = @import("quant.zig");
 pub const Tensor_mod = @import("Tensor.zig");

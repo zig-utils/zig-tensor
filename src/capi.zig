@@ -617,6 +617,89 @@ export fn zt_ctc_greedy_decode_v1(
     return .ok;
 }
 
+/// Active compute backend kind: 0=cpu_simd, 1=accelerate, 2=metal, 3=vulkan, 4=cuda.
+export fn zt_backend_kind_v1() u8 {
+    return @backingInt(tensor.backend.detectBest().kind);
+}
+
+export fn zt_group_norm_2d_inplace_v1(
+    x: ?[*]f32,
+    channels: usize,
+    spatial: usize,
+    num_groups: usize,
+    gamma: ?[*]const f32,
+    beta: ?[*]const f32,
+    eps: f32,
+) Status {
+    const xp = x orelse return .invalid_argument;
+    const total = std.math.mul(usize, channels, spatial) catch return .invalid_argument;
+    const g_slice: ?[]const f32 = if (gamma) |gp| gp[0..channels] else null;
+    const b_slice: ?[]const f32 = if (beta) |bp| bp[0..channels] else null;
+    tensor.conv2d.groupNorm2dInplace(xp[0..total], channels, spatial, num_groups, g_slice, b_slice, eps) catch return .invalid_argument;
+    return .ok;
+}
+
+export fn zt_resize_bicubic_2d_v1(
+    input: ?[*]const f32,
+    channels: usize,
+    h_in: usize,
+    w_in: usize,
+    h_out: usize,
+    w_out: usize,
+    align_corners: u8,
+    out: ?[*]f32,
+) Status {
+    const ip = input orelse return .invalid_argument;
+    const op = out orelse return .invalid_argument;
+    const in_sp = std.math.mul(usize, h_in, w_in) catch return .invalid_argument;
+    const out_sp = std.math.mul(usize, h_out, w_out) catch return .invalid_argument;
+    const in_tot = std.math.mul(usize, channels, in_sp) catch return .invalid_argument;
+    const out_tot = std.math.mul(usize, channels, out_sp) catch return .invalid_argument;
+    tensor.conv2d.resizeBicubic2d(ip[0..in_tot], channels, h_in, w_in, h_out, w_out, align_corners != 0, op[0..out_tot]) catch return .invalid_argument;
+    return .ok;
+}
+
+export fn zt_global_avg_pool_2d_v1(
+    input: ?[*]const f32,
+    channels: usize,
+    h: usize,
+    w: usize,
+    out: ?[*]f32,
+) Status {
+    if (channels == 0 or h == 0 or w == 0) return .invalid_argument;
+    const ip = input orelse return .invalid_argument;
+    const op = out orelse return .invalid_argument;
+    const sp = std.math.mul(usize, h, w) catch return .invalid_argument;
+    const tot = std.math.mul(usize, channels, sp) catch return .invalid_argument;
+    tensor.conv2d.globalAvgPool2d(ip[0..tot], channels, h, w, op[0..channels]);
+    return .ok;
+}
+
+export fn zt_linear_backward_v1(
+    input: ?[*]const f32,
+    weight: ?[*]const f32,
+    grad_out: ?[*]const f32,
+    batch: usize,
+    in_features: usize,
+    out_features: usize,
+    grad_input: ?[*]f32,
+    grad_weight: ?[*]f32,
+    grad_bias: ?[*]f32,
+) Status {
+    if (batch == 0 or in_features == 0 or out_features == 0) return .ok;
+    const ip = input orelse return .invalid_argument;
+    const wp = weight orelse return .invalid_argument;
+    const gop = grad_out orelse return .invalid_argument;
+    const bi = std.math.mul(usize, batch, in_features) catch return .invalid_argument;
+    const oi = std.math.mul(usize, out_features, in_features) catch return .invalid_argument;
+    const bo = std.math.mul(usize, batch, out_features) catch return .invalid_argument;
+    const gx: ?[]f32 = if (grad_input) |p| p[0..bi] else null;
+    const gw: ?[]f32 = if (grad_weight) |p| p[0..oi] else null;
+    const gb: ?[]f32 = if (grad_bias) |p| p[0..out_features] else null;
+    tensor.conv2d.linearBackward(ip[0..bi], wp[0..oi], gop[0..bo], batch, in_features, out_features, gx, gw, gb) catch return .invalid_argument;
+    return .ok;
+}
+
 test "C ABI capabilities, format detection, SGEMM, norms, quant, and DSP" {
     try std.testing.expect(zt_version_v1() >= 100);
     var caps = Capabilities{ .size = @sizeOf(Capabilities), .use_accelerate = 0, .use_metal = 0, .cpu_variant = 0, ._pad0 = 0, .max_workers = 0 };
@@ -813,4 +896,19 @@ test "C ABI capabilities, format detection, SGEMM, norms, quant, and DSP" {
     try std.testing.expectEqual(Status.ok, zt_ctc_greedy_decode_v1(&ctc_lp, 4, 3, 0, &ctc_out, 4, &ctc_len));
     try std.testing.expectEqual(@as(usize, 2), ctc_len);
     try std.testing.expectEqualSlices(u32, &.{ 1, 1 }, ctc_out[0..2]);
+
+    // Wave 7 exports: backendKind, groupNorm2d, resizeBicubic2d, globalAvgPool2d, linearBackward
+    try std.testing.expect(zt_backend_kind_v1() <= 4);
+    var gn2 = [_]f32{ 1, 3, 5, 7 };
+    try std.testing.expectEqual(Status.ok, zt_group_norm_2d_inplace_v1(&gn2, 2, 2, 1, null, null, 1e-5));
+    var bc_out: [4]f32 = undefined;
+    try std.testing.expectEqual(Status.ok, zt_resize_bicubic_2d_v1(&.{ 2, 2, 2, 2 }, 1, 2, 2, 2, 2, 0, &bc_out));
+    try std.testing.expectApproxEqAbs(@as(f32, 2.0), bc_out[0], 1e-5);
+    var gap_o: [1]f32 = undefined;
+    try std.testing.expectEqual(Status.ok, zt_global_avg_pool_2d_v1(&.{ 1, 2, 3, 4 }, 1, 2, 2, &gap_o));
+    try std.testing.expectApproxEqAbs(@as(f32, 2.5), gap_o[0], 1e-5);
+    var gb_w = [_]f32{ 0, 0 };
+    try std.testing.expectEqual(Status.ok, zt_linear_backward_v1(&.{ 1, 2 }, &.{ 3, 4 }, &.{5}, 1, 2, 1, null, &gb_w, null));
+    try std.testing.expectApproxEqAbs(@as(f32, 5.0), gb_w[0], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 10.0), gb_w[1], 1e-5);
 }

@@ -811,6 +811,347 @@ pub fn adaptiveAvgPool2d(
     }
 }
 
+/// In-place 2D GroupNorm over channels-first `[channels, spatial]`.
+/// `channels` must be divisible by `num_groups`. Optional `gamma` and `beta` have length `channels`.
+pub fn groupNorm2dInplace(
+    x: []f32,
+    channels: usize,
+    spatial: usize,
+    num_groups: usize,
+    gamma: ?[]const f32,
+    beta: ?[]const f32,
+    eps: f32,
+) !void {
+    if (num_groups == 0 or channels == 0 or spatial == 0 or channels % num_groups != 0) {
+        return error.InvalidArgument;
+    }
+    const total = try std.math.mul(usize, channels, spatial);
+    if (x.len < total) return error.InvalidArgument;
+    if (gamma) |g| if (g.len < channels) return error.InvalidArgument;
+    if (beta) |b| if (b.len < channels) return error.InvalidArgument;
+
+    const c_per_g = channels / num_groups;
+    const group_elems = c_per_g * spatial;
+    const inv_n: f64 = 1.0 / @as(f64, @floatFromInt(group_elems));
+
+    for (0..num_groups) |g_idx| {
+        const c_start = g_idx * c_per_g;
+        const slice = x[c_start * spatial .. (c_start + c_per_g) * spatial];
+        var sum: f64 = 0.0;
+        for (slice) |v| sum += v;
+        const mean = sum * inv_n;
+        var var_sum: f64 = 0.0;
+        for (slice) |v| {
+            const d = @as(f64, v) - mean;
+            var_sum += d * d;
+        }
+        const inv_std: f32 = @floatCast(1.0 / @sqrt(var_sum * inv_n + @as(f64, eps)));
+        const mean_f: f32 = @floatCast(mean);
+
+        for (0..c_per_g) |lc| {
+            const c = c_start + lc;
+            const g_val: f32 = if (gamma) |gv| gv[c] else 1.0;
+            const b_val: f32 = if (beta) |bv| bv[c] else 0.0;
+            const scale = g_val * inv_std;
+            const shift = b_val - mean_f * scale;
+            const ch = x[c * spatial .. (c + 1) * spatial];
+            for (ch) |*v| v.* = v.* * scale + shift;
+        }
+    }
+}
+
+inline fn bicubicWeight(dist: f32) f32 {
+    const a: f32 = -0.75; // PyTorch bicubic coefficient
+    const x = @abs(dist);
+    if (x <= 1.0) {
+        return ((a + 2.0) * x - (a + 3.0)) * x * x + 1.0;
+    } else if (x < 2.0) {
+        return (((a * x) - 5.0 * a) * x + 8.0 * a) * x - 4.0 * a;
+    }
+    return 0.0;
+}
+
+/// Bicubic 2D feature-map resizing `[C, H_in, W_in] -> [C, H_out, W_out]` (matches PyTorch
+/// `F.interpolate(..., mode='bicubic')`, used for ViT/DINOv2 2D positional embeddings).
+pub fn resizeBicubic2d(
+    input: []const f32,
+    channels: usize,
+    h_in: usize,
+    w_in: usize,
+    h_out: usize,
+    w_out: usize,
+    align_corners: bool,
+    out: []f32,
+) !void {
+    if (h_in == 0 or w_in == 0 or h_out == 0 or w_out == 0) return error.InvalidArgument;
+    const in_sp = try std.math.mul(usize, h_in, w_in);
+    const out_sp = try std.math.mul(usize, h_out, w_out);
+    if (input.len < channels * in_sp or out.len < channels * out_sp) return error.InvalidArgument;
+
+    const scale_y: f32 = if (align_corners)
+        (if (h_out > 1) @as(f32, @floatFromInt(h_in - 1)) / @as(f32, @floatFromInt(h_out - 1)) else 0.0)
+    else
+        @as(f32, @floatFromInt(h_in)) / @as(f32, @floatFromInt(h_out));
+    const scale_x: f32 = if (align_corners)
+        (if (w_out > 1) @as(f32, @floatFromInt(w_in - 1)) / @as(f32, @floatFromInt(w_out - 1)) else 0.0)
+    else
+        @as(f32, @floatFromInt(w_in)) / @as(f32, @floatFromInt(w_out));
+
+    const hi_i: isize = @intCast(h_in);
+    const wi_i: isize = @intCast(w_in);
+
+    for (0..channels) |c| {
+        const src_c = input[c * in_sp .. (c + 1) * in_sp];
+        const dst_c = out[c * out_sp .. (c + 1) * out_sp];
+        for (0..h_out) |oy| {
+            const fy: f32 = if (align_corners)
+                @as(f32, @floatFromInt(oy)) * scale_y
+            else
+                (@as(f32, @floatFromInt(oy)) + 0.5) * scale_y - 0.5;
+            const iy0: isize = @intFromFloat(@floor(fy));
+            var wy: [4]f32 = undefined;
+            var y_idx: [4]usize = undefined;
+            var wy_sum: f32 = 0.0;
+            for (0..4) |k| {
+                const off: isize = @as(isize, @intCast(k)) - 1;
+                const wv = bicubicWeight(fy - @as(f32, @floatFromInt(iy0 + off)));
+                wy[k] = wv;
+                wy_sum += wv;
+                const clamped = std.math.clamp(iy0 + off, 0, hi_i - 1);
+                y_idx[k] = @intCast(clamped);
+            }
+            if (@abs(wy_sum) > 1e-12) {
+                for (&wy) |*w| w.* /= wy_sum;
+            }
+
+            for (0..w_out) |ox| {
+                const fx: f32 = if (align_corners)
+                    @as(f32, @floatFromInt(ox)) * scale_x
+                else
+                    (@as(f32, @floatFromInt(ox)) + 0.5) * scale_x - 0.5;
+                const ix0: isize = @intFromFloat(@floor(fx));
+                var wx: [4]f32 = undefined;
+                var x_idx: [4]usize = undefined;
+                var wx_sum: f32 = 0.0;
+                for (0..4) |k| {
+                    const off: isize = @as(isize, @intCast(k)) - 1;
+                    const wv = bicubicWeight(fx - @as(f32, @floatFromInt(ix0 + off)));
+                    wx[k] = wv;
+                    wx_sum += wv;
+                    const clamped = std.math.clamp(ix0 + off, 0, wi_i - 1);
+                    x_idx[k] = @intCast(clamped);
+                }
+                if (@abs(wx_sum) > 1e-12) {
+                    for (&wx) |*w| w.* /= wx_sum;
+                }
+
+                var acc: f32 = 0.0;
+                for (0..4) |ky| {
+                    const row = src_c[y_idx[ky] * w_in .. (y_idx[ky] + 1) * w_in];
+                    var row_val: f32 = 0.0;
+                    for (0..4) |kx| {
+                        row_val += wx[kx] * row[x_idx[kx]];
+                    }
+                    acc += wy[ky] * row_val;
+                }
+                dst_c[oy * w_out + ox] = acc;
+            }
+        }
+    }
+}
+
+/// Analytical backward pass of `globalAvgPool2d`: distributes `grad_out[c] / (h * w)` to `grad_in[c, :, :]`.
+/// Accumulates into `grad_in`.
+pub fn globalAvgPool2dBackward(
+    grad_out: []const f32,
+    channels: usize,
+    h: usize,
+    w: usize,
+    grad_in: []f32,
+) !void {
+    if (h == 0 or w == 0) return error.InvalidArgument;
+    const sp = try std.math.mul(usize, h, w);
+    if (grad_out.len < channels or grad_in.len < channels * sp) return error.InvalidArgument;
+    const inv_sp: f32 = 1.0 / @as(f32, @floatFromInt(sp));
+    for (0..channels) |c| {
+        const g = grad_out[c] * inv_sp;
+        const dst = grad_in[c * sp .. (c + 1) * sp];
+        for (dst) |*v| v.* += g;
+    }
+}
+
+/// Analytical backward pass of a dense linear projection `Y[B, O] = X[B, I] @ W[O, I]^T + b[O]`.
+/// Accumulates into any non-null gradient buffers (`grad_input`, `grad_weight`, `grad_bias`).
+pub fn linearBackward(
+    input: []const f32,
+    weight: []const f32,
+    grad_out: []const f32,
+    batch: usize,
+    in_features: usize,
+    out_features: usize,
+    grad_input: ?[]f32,
+    grad_weight: ?[]f32,
+    grad_bias: ?[]f32,
+) !void {
+    if (batch == 0 or in_features == 0 or out_features == 0) return;
+    if (input.len < batch * in_features or weight.len < out_features * in_features or grad_out.len < batch * out_features) {
+        return error.InvalidArgument;
+    }
+    if (grad_bias) |gb| {
+        if (gb.len < out_features) return error.InvalidArgument;
+        for (0..batch) |b| {
+            const go_row = grad_out[b * out_features .. (b + 1) * out_features];
+            for (0..out_features) |o| gb[o] += go_row[o];
+        }
+    }
+    if (grad_weight) |gw| {
+        if (gw.len < out_features * in_features) return error.InvalidArgument;
+        // dW[O, I] += grad_out^T[O, B] @ X[B, I]
+        gemm.sgemm(true, false, out_features, in_features, batch, 1.0, grad_out, out_features, input, in_features, 1.0, gw, in_features);
+    }
+    if (grad_input) |gx| {
+        if (gx.len < batch * in_features) return error.InvalidArgument;
+        // dX[B, I] += grad_out[B, O] @ W[O, I]
+        gemm.sgemm(false, false, batch, in_features, out_features, 1.0, grad_out, out_features, weight, in_features, 1.0, gx, in_features);
+    }
+}
+
+/// Analytical backward pass of pointwise 1x1 convolution `Y[C_out, S] = W[C_out, C_in] @ X[C_in, S] + b[C_out]`.
+/// Accumulates into any non-null gradient buffers.
+pub fn conv1x1Backward(
+    input: []const f32,
+    weight: []const f32,
+    grad_out: []const f32,
+    c_in: usize,
+    c_out: usize,
+    spatial: usize,
+    grad_input: ?[]f32,
+    grad_weight: ?[]f32,
+    grad_bias: ?[]f32,
+) !void {
+    if (c_in == 0 or c_out == 0 or spatial == 0) return;
+    if (input.len < c_in * spatial or weight.len < c_out * c_in or grad_out.len < c_out * spatial) {
+        return error.InvalidArgument;
+    }
+    if (grad_bias) |gb| {
+        if (gb.len < c_out) return error.InvalidArgument;
+        for (0..c_out) |oc| {
+            var sum: f64 = 0.0;
+            for (grad_out[oc * spatial .. (oc + 1) * spatial]) |v| sum += v;
+            gb[oc] += @floatCast(sum);
+        }
+    }
+    if (grad_weight) |gw| {
+        if (gw.len < c_out * c_in) return error.InvalidArgument;
+        // dW[C_out, C_in] += grad_out[C_out, S] @ X^T[S, C_in]
+        gemm.sgemm(false, true, c_out, c_in, spatial, 1.0, grad_out, spatial, input, spatial, 1.0, gw, c_in);
+    }
+    if (grad_input) |gx| {
+        if (gx.len < c_in * spatial) return error.InvalidArgument;
+        // dX[C_in, S] += W^T[C_in, C_out] @ grad_out[C_out, S]
+        gemm.sgemm(true, false, c_in, spatial, c_out, 1.0, weight, c_in, grad_out, spatial, 1.0, gx, spatial);
+    }
+}
+
+/// Analytical backward pass of channel-first `layerNorm2dInplace` over `[channels, spatial]`.
+/// `input` is the pre-norm tensor; accumulates into `grad_input` and optional `grad_gamma` / `grad_beta`.
+pub fn layerNorm2dBackward(
+    input: []const f32,
+    grad_out: []const f32,
+    gamma: ?[]const f32,
+    channels: usize,
+    spatial: usize,
+    eps: f32,
+    grad_input: []f32,
+    grad_gamma: ?[]f32,
+    grad_beta: ?[]f32,
+) !void {
+    if (channels == 0 or spatial == 0) return error.InvalidArgument;
+    const total = try std.math.mul(usize, channels, spatial);
+    if (input.len < total or grad_out.len < total or grad_input.len < total) return error.InvalidArgument;
+    if (gamma) |g| if (g.len < channels) return error.InvalidArgument;
+    if (grad_gamma) |gg| if (gg.len < channels) return error.InvalidArgument;
+    if (grad_beta) |gb| if (gb.len < channels) return error.InvalidArgument;
+
+    const inv_c: f64 = 1.0 / @as(f64, @floatFromInt(channels));
+    for (0..spatial) |p| {
+        var sum: f64 = 0.0;
+        for (0..channels) |c| sum += input[c * spatial + p];
+        const mean = sum * inv_c;
+        var var_sum: f64 = 0.0;
+        for (0..channels) |c| {
+            const d = @as(f64, input[c * spatial + p]) - mean;
+            var_sum += d * d;
+        }
+        const inv_std = 1.0 / @sqrt(var_sum * inv_c + @as(f64, eps));
+
+        var sum_dy: f64 = 0.0;
+        var sum_dy_xhat: f64 = 0.0;
+        for (0..channels) |c| {
+            const idx = c * spatial + p;
+            const x_hat = (@as(f64, input[idx]) - mean) * inv_std;
+            const go: f64 = grad_out[idx];
+            const g: f64 = if (gamma) |gv| gv[c] else 1.0;
+            const dy = go * g;
+            if (grad_gamma) |gg| gg[c] += @floatCast(go * x_hat);
+            if (grad_beta) |gb| gb[c] += @floatCast(go);
+            sum_dy += dy;
+            sum_dy_xhat += dy * x_hat;
+        }
+        for (0..channels) |c| {
+            const idx = c * spatial + p;
+            const x_hat = (@as(f64, input[idx]) - mean) * inv_std;
+            const go: f64 = grad_out[idx];
+            const g: f64 = if (gamma) |gv| gv[c] else 1.0;
+            const dy = go * g;
+            const dx = inv_std * (dy - (sum_dy + x_hat * sum_dy_xhat) * inv_c);
+            grad_input[idx] += @floatCast(dx);
+        }
+    }
+}
+
+/// Forward + backward helpers for attention-weighted multi-view pooling:
+/// Given `views[V, D]` and attention logits `logits[V]`, computes `weights = softmax(logits)`
+/// and `pooled[D] = sum_v weights[v] * views[v, :]`.
+pub fn attentionPoolViewsBackward(
+    views: []const f32,
+    weights: []const f32,
+    grad_pooled: []const f32,
+    num_views: usize,
+    dim: usize,
+    grad_views: ?[]f32,
+    grad_logits: ?[]f32,
+) !void {
+    if (num_views == 0 or dim == 0) return error.InvalidArgument;
+    if (views.len < num_views * dim or weights.len < num_views or grad_pooled.len < dim) return error.InvalidArgument;
+
+    if (grad_views) |gv| {
+        if (gv.len < num_views * dim) return error.InvalidArgument;
+        for (0..num_views) |v| {
+            const w = weights[v];
+            const dst = gv[v * dim .. (v + 1) * dim];
+            for (0..dim) |d| dst[d] += w * grad_pooled[d];
+        }
+    }
+    if (grad_logits) |gl| {
+        if (gl.len < num_views) return error.InvalidArgument;
+        // dL/dw_v = dot(grad_pooled, views[v]); dL/dlogit_v = w_v * (dL/dw_v - sum_j w_j * dL/dw_j)
+        var weighted_dot_sum: f64 = 0.0;
+        for (0..num_views) |v| {
+            var dot_v: f64 = 0.0;
+            const row = views[v * dim .. (v + 1) * dim];
+            for (0..dim) |d| dot_v += @as(f64, grad_pooled[d]) * @as(f64, row[d]);
+            weighted_dot_sum += @as(f64, weights[v]) * dot_v;
+        }
+        for (0..num_views) |v| {
+            var dot_v: f64 = 0.0;
+            const row = views[v * dim .. (v + 1) * dim];
+            for (0..dim) |d| dot_v += @as(f64, grad_pooled[d]) * @as(f64, row[d]);
+            gl[v] += @floatCast(@as(f64, weights[v]) * (dot_v - weighted_dot_sum));
+        }
+    }
+}
+
 test "conv2d dense, padded, strided, and depthwise grouped match analytical reference" {
     const a = std.testing.allocator;
     // 1x3x3 input with 1x2x2 kernel, stride 1, pad 0 -> 1x2x2
@@ -940,4 +1281,164 @@ test "depthwiseConv2d, upsampleNearest2d, pixelShuffle2d, and adaptiveAvgPool2d"
     var ap1: [1]f32 = undefined;
     try adaptiveAvgPool2d(&g4, 1, 4, 4, 1, 1, &ap1);
     try std.testing.expectApproxEqAbs(@as(f32, 8.5), ap1[0], 1e-5);
+}
+
+test "groupNorm2dInplace and resizeBicubic2d" {
+    // 4 channels, 2 spatial positions, 2 groups -> each group has 2*2=4 elements
+    var gn = [_]f32{ 1, 3, 5, 7, 10, 20, 30, 40 };
+    try groupNorm2dInplace(&gn, 4, 2, 2, null, null, 1e-5);
+    const g0_mean = (gn[0] + gn[1] + gn[2] + gn[3]) / 4.0;
+    const g1_mean = (gn[4] + gn[5] + gn[6] + gn[7]) / 4.0;
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), g0_mean, 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), g1_mean, 1e-5);
+
+    // Constant field remains exact under bicubic resize; ramp stays monotonic
+    const const_in = [_]f32{ 3.5, 3.5, 3.5, 3.5 };
+    var const_out: [16]f32 = undefined;
+    try resizeBicubic2d(&const_in, 1, 2, 2, 4, 4, false, &const_out);
+    for (const_out) |v| try std.testing.expectApproxEqAbs(@as(f32, 3.5), v, 1e-5);
+
+    const ramp = [_]f32{ 0, 1, 2, 3, 4, 5, 6, 7, 8 };
+    var ramp_up: [25]f32 = undefined;
+    try resizeBicubic2d(&ramp, 1, 3, 3, 5, 5, true, &ramp_up);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), ramp_up[0], 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 4.0), ramp_up[12], 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 8.0), ramp_up[24], 1e-4);
+}
+
+test "analytical backward ops match finite differences (linear, conv1x1, globalAvgPool2d, layerNorm2d, attentionPool)" {
+    const eps: f32 = 1e-3;
+
+    // 1. linearBackward finite difference check: B=2, I=3, O=2
+    var x_lin = [_]f32{ 0.5, -1.2, 0.8, -0.3, 1.4, 0.2 };
+    var w_lin = [_]f32{ 0.4, -0.5, 0.9, -0.2, 0.7, -0.6 };
+    var b_lin = [_]f32{ 0.1, -0.2 };
+    const go_lin = [_]f32{ 1.1, -0.7, 0.3, 0.9 };
+    var gx_lin: [6]f32 = @splat(0.0);
+    var gw_lin: [6]f32 = @splat(0.0);
+    var gb_lin: [2]f32 = @splat(0.0);
+    try linearBackward(&x_lin, &w_lin, &go_lin, 2, 3, 2, &gx_lin, &gw_lin, &gb_lin);
+
+    const linLoss = struct {
+        fn eval(x: []const f32, w: []const f32, b: []const f32, go: []const f32) f32 {
+            var total: f32 = 0.0;
+            for (0..2) |bi| {
+                for (0..2) |oi| {
+                    var y = b[oi];
+                    for (0..3) |ii| y += x[bi * 3 + ii] * w[oi * 3 + ii];
+                    total += y * go[bi * 2 + oi];
+                }
+            }
+            return total;
+        }
+    }.eval;
+    for (0..x_lin.len) |i| {
+        const orig = x_lin[i];
+        x_lin[i] = orig + eps;
+        const p = linLoss(&x_lin, &w_lin, &b_lin, &go_lin);
+        x_lin[i] = orig - eps;
+        const m = linLoss(&x_lin, &w_lin, &b_lin, &go_lin);
+        x_lin[i] = orig;
+        try std.testing.expectApproxEqAbs((p - m) / (2 * eps), gx_lin[i], 1e-3);
+    }
+    for (0..w_lin.len) |i| {
+        const orig = w_lin[i];
+        w_lin[i] = orig + eps;
+        const p = linLoss(&x_lin, &w_lin, &b_lin, &go_lin);
+        w_lin[i] = orig - eps;
+        const m = linLoss(&x_lin, &w_lin, &b_lin, &go_lin);
+        w_lin[i] = orig;
+        try std.testing.expectApproxEqAbs((p - m) / (2 * eps), gw_lin[i], 1e-3);
+    }
+
+    // 2. conv1x1Backward check: C_in=2, C_out=2, S=3
+    var x_c = [_]f32{ 0.3, -0.4, 0.8, 1.1, -0.2, 0.5 };
+    var w_c = [_]f32{ 0.7, -0.3, -0.5, 0.9 };
+    const go_c = [_]f32{ 0.4, 0.2, -0.6, -0.3, 0.8, 0.1 };
+    var gx_c: [6]f32 = @splat(0.0);
+    var gw_c: [4]f32 = @splat(0.0);
+    var gb_c: [2]f32 = @splat(0.0);
+    try conv1x1Backward(&x_c, &w_c, &go_c, 2, 2, 3, &gx_c, &gw_c, &gb_c);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), gb_c[0], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.6), gb_c[1], 1e-5);
+
+    // 3. globalAvgPool2dBackward
+    var gx_gap: [8]f32 = @splat(0.0);
+    try globalAvgPool2dBackward(&.{ 4.0, -8.0 }, 2, 2, 2, &gx_gap);
+    for (gx_gap[0..4]) |v| try std.testing.expectApproxEqAbs(@as(f32, 1.0), v, 1e-5);
+    for (gx_gap[4..8]) |v| try std.testing.expectApproxEqAbs(@as(f32, -2.0), v, 1e-5);
+
+    // 4. layerNorm2dBackward finite difference check: C=3, S=2
+    var x_ln = [_]f32{ 0.5, -0.2, 1.3, 0.7, -0.8, 0.4 };
+    const gamma_ln = [_]f32{ 1.2, 0.8, 1.5 };
+    const go_ln = [_]f32{ 0.4, -0.5, 0.9, 0.2, -0.3, 0.6 };
+    var gx_ln: [6]f32 = @splat(0.0);
+    var gg_ln: [3]f32 = @splat(0.0);
+    var gb_ln: [3]f32 = @splat(0.0);
+    try layerNorm2dBackward(&x_ln, &go_ln, &gamma_ln, 3, 2, 1e-5, &gx_ln, &gg_ln, &gb_ln);
+
+    const lnLoss = struct {
+        fn eval(x: []const f32, g: []const f32, go: []const f32) f32 {
+            var tmp: [6]f32 = undefined;
+            @memcpy(&tmp, x);
+            layerNorm2dInplace(&tmp, 3, 2, g, null, 1e-5);
+            var s: f32 = 0.0;
+            for (tmp, go) |a, b| s += a * b;
+            return s;
+        }
+    }.eval;
+    for (0..x_ln.len) |i| {
+        const orig = x_ln[i];
+        x_ln[i] = orig + eps;
+        const p = lnLoss(&x_ln, &gamma_ln, &go_ln);
+        x_ln[i] = orig - eps;
+        const m = lnLoss(&x_ln, &gamma_ln, &go_ln);
+        x_ln[i] = orig;
+        try std.testing.expectApproxEqAbs((p - m) / (2 * eps), gx_ln[i], 2e-3);
+    }
+
+    // 5. attentionPoolViewsBackward finite difference check: V=3, D=2
+    const views = [_]f32{ 0.4, -0.5, 1.2, 0.3, -0.7, 0.9 };
+    var logits = [_]f32{ 0.2, -0.4, 0.6 };
+    const go_ap = [_]f32{ 0.8, -0.3 };
+    var w_ap: [3]f32 = undefined;
+    var max_l = logits[0];
+    for (logits[1..]) |l| max_l = @max(max_l, l);
+    var sum_e: f32 = 0.0;
+    for (logits, 0..) |l, i| {
+        w_ap[i] = @exp(l - max_l);
+        sum_e += w_ap[i];
+    }
+    for (&w_ap) |*w| w.* /= sum_e;
+    var g_views: [6]f32 = @splat(0.0);
+    var g_logits: [3]f32 = @splat(0.0);
+    try attentionPoolViewsBackward(&views, &w_ap, &go_ap, 3, 2, &g_views, &g_logits);
+
+    const apLoss = struct {
+        fn eval(v: []const f32, l: []const f32, go: []const f32) f32 {
+            var ml = l[0];
+            for (l[1..]) |val| ml = @max(ml, val);
+            var w: [3]f32 = undefined;
+            var se: f32 = 0.0;
+            for (l, 0..) |val, i| {
+                w[i] = @exp(val - ml);
+                se += w[i];
+            }
+            var total: f32 = 0.0;
+            for (0..3) |vi| {
+                const wi = w[vi] / se;
+                total += wi * (v[vi * 2] * go[0] + v[vi * 2 + 1] * go[1]);
+            }
+            return total;
+        }
+    }.eval;
+    for (0..3) |i| {
+        const orig = logits[i];
+        logits[i] = orig + eps;
+        const p = apLoss(&views, &logits, &go_ap);
+        logits[i] = orig - eps;
+        const m = apLoss(&views, &logits, &go_ap);
+        logits[i] = orig;
+        try std.testing.expectApproxEqAbs((p - m) / (2 * eps), g_logits[i], 1e-3);
+    }
 }

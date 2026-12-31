@@ -140,6 +140,7 @@ pub fn build(b: *std.Build) void {
 
     const granular_files = [_]struct { step: []const u8, path: []const u8 }{
         .{ .step = "test-cpu", .path = "src/cpu.zig" },
+        .{ .step = "test-backend", .path = "src/backend.zig" },
         .{ .step = "test-tensor", .path = "src/Tensor.zig" },
         .{ .step = "test-quant", .path = "src/quant.zig" },
         .{ .step = "test-gemm", .path = "src/gemm.zig" },
